@@ -125,6 +125,33 @@ __device__ __forceinline__ uint32_t tile_slot0(int64_t k0, int64_t cap, bool pow
 __device__ __forceinline__ void load_tile_f16(const AttnPromptArgs& a, KvTile& sm, int kvh, int64_t k0, int64_t lo, int64_t hi,
                                               int tid, bool cap_pow2, bool chunk_pow2) {
     constexpr int kPieces = kKeys * kHeadDim / 8;
+    if (a.block_table != nullptr) {
+        const __half* kc = static_cast<const __half*>(a.k_cache) + (size_t) kvh * kHeadDim;
+        const __half* vc = static_cast<const __half*>(a.v_cache) + (size_t) kvh * kHeadDim;
+        if ((k0 & kKvBlockMask) == 0 && k0 >= lo && k0 + kKeys - 1 <= hi) {
+            const uint32_t s0 = (uint32_t) a.block_table[k0 >> kKvBlockShift] << kKvBlockShift;
+#pragma unroll
+            for (int c = tid; c < 2 * kPieces; c += kThreads) {
+                const bool isv = c >= kPieces;
+                const int rem = isv ? c - kPieces : c;
+                const int j = rem >> 4, col = (rem & 15) * 8;
+                const size_t off = (size_t) (s0 + (uint32_t) j) * (kKvHeads * kHeadDim) + col;
+                cp16(isv ? &sm.v[j][col] : &sm.k[j][col], (isv ? vc : kc) + off, true);
+            }
+            return;
+        }
+        for (int c = tid; c < 2 * kPieces; c += kThreads) {
+            const bool isv = c >= kPieces;
+            const int rem = isv ? c - kPieces : c;
+            const int j = rem >> 4, col = (rem & 15) * 8;
+            const int64_t key = k0 + j;
+            const bool ok = key >= lo && key <= hi;
+            const int64_t slot = ok ? (((int64_t) a.block_table[key >> kKvBlockShift] << kKvBlockShift) | (key & kKvBlockMask)) : 0;
+            const __half* src = (isv ? vc : kc) + (size_t) slot * (kKvHeads * kHeadDim) + col;
+            cp16(isv ? &sm.v[j][col] : &sm.k[j][col], src, ok);
+        }
+        return;
+    }
     if (k0 >= lo && k0 + kKeys - 1 <= hi && (k0 + kKeys <= a.pos0 || k0 >= a.pos0)) {
         const bool fresh = k0 >= a.pos0;
         const int64_t cap = fresh ? a.chunk_cap : a.cap;
@@ -176,6 +203,33 @@ __device__ __forceinline__ void load_raw_tile(const AttnPromptArgs& a, RawKvTile
     constexpr int kRowB = RawKvTile<K>::kRowB;
     constexpr int kVecs = kRowB / 16;
     constexpr int kPieces = kKeys * kVecs;
+    if (a.block_table != nullptr) {
+        const uint8_t* kc = static_cast<const uint8_t*>(a.k_cache) + (size_t) kvh * kRowB;
+        const uint8_t* vc = static_cast<const uint8_t*>(a.v_cache) + (size_t) kvh * kRowB;
+        if ((k0 & kKvBlockMask) == 0 && k0 >= lo && k0 + kKeys - 1 <= hi) {
+            const uint32_t s0 = (uint32_t) a.block_table[k0 >> kKvBlockShift] << kKvBlockShift;
+#pragma unroll
+            for (int c = tid; c < 2 * kPieces; c += kThreads) {
+                const bool isv = c >= kPieces;
+                const int rem = isv ? c - kPieces : c;
+                const int j = rem / kVecs, col = (rem - j * kVecs) * 16;
+                const size_t off = (size_t) (s0 + (uint32_t) j) * (kKvHeads * kRowB) + col;
+                cp16(isv ? &rt.v[j][col] : &rt.k[j][col], (isv ? vc : kc) + off, true);
+            }
+            return;
+        }
+        for (int c = tid; c < 2 * kPieces; c += kThreads) {
+            const bool isv = c >= kPieces;
+            const int rem = isv ? c - kPieces : c;
+            const int j = rem / kVecs, col = (rem - j * kVecs) * 16;
+            const int64_t key = k0 + j;
+            const bool ok = key >= lo && key <= hi;
+            const int64_t slot = ok ? (((int64_t) a.block_table[key >> kKvBlockShift] << kKvBlockShift) | (key & kKvBlockMask)) : 0;
+            const uint8_t* src = (isv ? vc : kc) + (size_t) slot * (kKvHeads * kRowB) + col;
+            cp16(isv ? &rt.v[j][col] : &rt.k[j][col], src, ok);
+        }
+        return;
+    }
     if (k0 >= lo && k0 + kKeys - 1 <= hi && (k0 + kKeys <= a.pos0 || k0 >= a.pos0)) {
         const bool fresh = k0 >= a.pos0;
         const int64_t cap = fresh ? a.chunk_cap : a.cap;
@@ -238,6 +292,25 @@ __device__ __forceinline__ void unpack_raw_tile(const RawKvTile<K>& rt, KvTile& 
             const __half2 k16384 = __half2half2(__ushort_as_half(0x7400u));
             const __half2 sc = *reinterpret_cast<const __half2*>(&sc_u);
             auto dec8 = [&](uint32_t codes) {
+#if defined(BASALT_PTX_E2M1)
+                uint32_t r0, r1, r2, r3;
+                asm("{\n"
+                    "  .reg .b8 b0, b1, b2, b3;\n"
+                    "  .reg .b32 t0, t1, t2, t3;\n"
+                    "  mov.b32 {b0, b1, b2, b3}, %4;\n"
+                    "  cvt.rn.f16x2.e2m1x2 t0, b0;\n"
+                    "  cvt.rn.f16x2.e2m1x2 t1, b1;\n"
+                    "  cvt.rn.f16x2.e2m1x2 t2, b2;\n"
+                    "  cvt.rn.f16x2.e2m1x2 t3, b3;\n"
+                    "  mul.rn.f16x2 %0, t0, %5;\n"
+                    "  mul.rn.f16x2 %1, t1, %5;\n"
+                    "  mul.rn.f16x2 %2, t2, %5;\n"
+                    "  mul.rn.f16x2 %3, t3, %5;\n"
+                    "}\n"
+                    : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                    : "r"(codes), "r"(sc_u));
+                return make_uint4(r0, r1, r2, r3);
+#else
                 uint32_t r[4];
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
@@ -248,6 +321,7 @@ __device__ __forceinline__ void unpack_raw_tile(const RawKvTile<K>& rt, KvTile& 
                     r[e] = *reinterpret_cast<const uint32_t*>(&v);
                 }
                 return make_uint4(r[0], r[1], r[2], r[3]);
+#endif
             };
             *reinterpret_cast<uint4*>(dst) = dec8(u.x);
             *reinterpret_cast<uint4*>(dst + 8) = dec8(u.y);

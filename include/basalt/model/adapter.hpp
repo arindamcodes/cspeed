@@ -121,7 +121,10 @@ struct LoadRequest {
     RopeFlags rope;                   ///< the rope scaling flags, for a model that takes them (rope_flags.hpp)
     RouteFlags route;                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)
     int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)
-    int64_t kv_floor = 0;             ///< --kv-pool: the KV held from start as a floor, in tokens (core::kKvFloorFull: all of it); 0: none, the pool is elastic
+    int64_t kv_floor = 0;
+    bool paged_kv = false;            ///< --paged-kv: MAX-style paged KV + Radix Trie prefix cache
+    std::string paged_kv_eviction = "lru";
+    int64_t paged_kv_blocks = 0;             ///< --kv-pool: the KV held from start as a floor, in tokens (core::kKvFloorFull: all of it); 0: none, the pool is elastic
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
 };
@@ -406,6 +409,11 @@ public:
     /// Check source eligibility without changing either session or issuing device work.
     virtual bool can_copy_cells_from(const ModelSession&, int64_t) const { return copies_cells(); }
     virtual Result copy_cells_from(ModelSession& from, int64_t positions) { (void) from; (void) positions; return {Status::NotImplemented, "this model copies no cells"}; }
+    /// Paged-KV Radix Trie prefix cache hooks (MAX-style zero-copy physical block sharing + hybrid boundary snapshots).
+    virtual bool paged_kv_enabled() const { return false; }
+    virtual int64_t paged_prefix_match(const int32_t* tokens, int64_t n_tokens) { (void) tokens; (void) n_tokens; return 0; }
+    virtual Result paged_prefix_restore(const int32_t* tokens, int64_t prefix_tokens) { (void) tokens; (void) prefix_tokens; return {Status::NotImplemented, "not paged"}; }
+    virtual void paged_prefix_commit(const int32_t* tokens, int64_t n_tokens) { (void) tokens; (void) n_tokens; }
     /// Whether the session gives its cells where they are (cells_source) and takes them from a disk read that left them
     /// in its files (restore_cells_read): a conversation RAM does not admit whole then goes to and from the disk tier a
     /// buffer at a time.

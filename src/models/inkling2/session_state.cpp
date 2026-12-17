@@ -18,8 +18,44 @@ bool Session::caches_usable() {
 void Session::count_backed() {
     backed_ = m_.context();
     for (const core::PooledKv& p : pooled_)   // the positions the mapped granules hold
-        if (!p.empty()) backed_ = std::min(backed_, (int64_t) (p.cell_backing() / p.position_bytes()));
+        if (!p.empty() && p.position_bytes() > 0) backed_ = std::min(backed_, (int64_t) (p.cell_backing() / p.position_bytes()));
+    if (m_.paged_kv()) {
+        if (!holding_ && host_bt_.empty()) backed_ = 0;
+        else backed_ = std::min(backed_, (int64_t) host_bt_.size() * (int64_t) kKvBlockSize);
+    }
     if (dspark_.on()) backed_ = std::min(backed_, std::max<int64_t>(0, dspark_.backed_cells() - kDsBlock));
+}
+
+bool Session::upload_block_table(std::string& err) {
+    if (!m_.paged_kv() || host_bt_.empty()) return true;
+    if ((int32_t) host_bt_.size() > block_table_cap_) {
+        err = "inkling2 paged-kv: block table exceeds context capacity";
+        return false;
+    }
+    std::memcpy(block_table_h_, host_bt_.data(), host_bt_.size() * sizeof(int32_t));
+    const core::OnDevice on(m_.device());
+    if (cudaMemcpyAsync(block_table_d_, block_table_h_, host_bt_.size() * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+        err = "inkling2 paged-kv: block table upload failed";
+        return false;
+    }
+    return true;
+}
+
+bool Session::apply_cow_ops(const std::vector<core::CopyOnWriteOp>& ops, std::string& err) {
+    if (ops.empty()) return true;
+    const core::OnDevice on(m_.device());
+    const int n_full = m_.paged_full_visits();
+    const int rb = m_.paged_row_bytes();
+    for (const core::CopyOnWriteOp& op : ops) {
+        for (int fi = 0; fi < n_full; ++fi)
+            copy_kv_block_pair(m_.paged_k(fi), m_.paged_v(fi), op.src_block, op.dst_block, rb, stream_);
+    }
+    if (cudaGetLastError() != cudaSuccess) {
+        err = "inkling2 paged-kv: copy-on-write block copy failed";
+        return false;
+    }
+    return true;
 }
 
 // The decode read-ahead's saved expert addresses (rec_blobs_, written by the window before) are dropped once a copy has
@@ -41,9 +77,29 @@ bool Session::drop_stale_read_ahead(std::string& err) {
 // experts' card copies go back to RAM first, the lowest ranked first, until the grow leaves the effective reserve
 // (held_free) free by the counted room, as far as copies remain: best effort. False when the pool is short (nothing
 // changes then), or when even without any copy the card has no room.
-bool Session::ensure_positions(int64_t positions, std::string& err) {
-    if (positions <= backed_) return true;
+bool Session::ensure_positions(int64_t positions, std::string& err, int64_t write_from) {
     const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
+    if (m_.paged_kv()) {
+        const int64_t wf = write_from >= 0 ? write_from : (int64_t) hist_.size();
+        std::vector<core::CopyOnWriteOp> cow_ops;
+        std::vector<int32_t> new_bt;
+        if (!m_.paged_mgr()->allocate_slots(seq_id_, positions, wf, cow_ops, new_bt)) {
+            err = "the paged KV block pool has no room for " + std::to_string(positions) + " positions (" +
+                  m_.paged_mgr()->summary_line() + ")";
+            return false;
+        }
+        if (!apply_cow_ops(cow_ops, err)) return false;
+        if (new_bt != host_bt_) {
+            host_bt_ = std::move(new_bt);
+            if (!upload_block_table(err)) return false;
+        }
+        if (holding_ && positions <= backed_ && (!dspark_.on() || dspark_.backed_cells() >= positions + kDsBlock)) {
+            count_backed();
+            return true;
+        }
+    } else if (positions <= backed_) {
+        return true;
+    }
     const int64_t target = std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step());
     // without --vram-reserve-mib a slot that takes a conversation beside another one counts its window graphs at their
     // cap (InklingModel::slots_holding): the keep counts one slot's
@@ -151,6 +207,20 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
 // The caches give their pools back what lies past `keep` positions.
 bool Session::trim_to(int64_t keep) {
     const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
+    if (m_.paged_kv()) {
+        if (keep <= 0) {
+            m_.paged_mgr()->release_sequence(seq_id_);
+            host_bt_.clear();
+        } else {
+            std::vector<int32_t> new_bt;
+            m_.paged_mgr()->trim_sequence(seq_id_, keep, new_bt);
+            if (new_bt != host_bt_) {
+                host_bt_ = std::move(new_bt);
+                std::string dummy;
+                (void) upload_block_table(dummy);
+            }
+        }
+    }
     const uint64_t base = backing_bytes(), d0 = dspark_.backing_bytes();
     const int64_t backed_keep = keep <= 0 ? 0 : std::max(keep, kv_floor());   // 0: the conversation left, the rings too
     for (int c = 0; c < m_.cards(); ++c)
@@ -266,6 +336,12 @@ bool Session::settle_hits() {
 // caches back (resume_trims): the caches give back the cells past what the prompt needs (never below the base), and the
 // RAM experts come back to the card while it has room. Any other resume leaves both as they are.
 bool Session::restart_positions(int64_t positions, int64_t at) {
+    if (m_.paged_kv() && at == 0) {
+        m_.paged_mgr()->release_sequence(seq_id_);
+        host_bt_.clear();
+        hist_.clear();
+        backed_ = 0;
+    }
     const int64_t keep = kept_positions(positions, kv_step(), kv_step(), m_.context());
     if (at > 0 && !resume_trims(keep, backed_)) return true;
     if (!feed_heat()) return false;
@@ -354,10 +430,27 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
         k.head_dim = kHeadDim;
         k.k.resize_for_overwrite(run);
         k.v.resize_for_overwrite(run);
-        const auto down = [](const void* dev, core::ConversationBuffer& to) {
-            return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
-                return basalt::core::device_copy(p, (const uint8_t*) dev + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
-            });
+        const auto down = [&](const void* dev, core::ConversationBuffer& to) {
+            if (!m_.paged_kv()) {
+                return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
+                    return basalt::core::device_copy(p, (const uint8_t*) dev + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+                });
+            }
+            const size_t cb = (size_t) cell_bytes();
+            const size_t blk_b = (size_t) kKvBlockSize * cb;
+            size_t off = 0;
+            for (int64_t pos = 0; pos < positions; pos += kKvBlockSize) {
+                const int32_t lb = (int32_t) (pos >> kKvBlockShift);
+                const int32_t pb = host_bt_[(size_t) lb];
+                const size_t chunk = (size_t) std::min<int64_t>(kKvBlockSize, positions - pos) * cb;
+                const bool ok = to.visit(off, chunk, [&](uint8_t* p, size_t n, size_t seg_at) {
+                    return basalt::core::device_copy(p, (const uint8_t*) dev + (size_t) pb * blk_b + (seg_at - off), n,
+                                                     cudaMemcpyDeviceToHost) == cudaSuccess;
+                });
+                if (!ok) return false;
+                off += chunk;
+            }
+            return true;
         };
         if (!down(c.k, k.k) || !down(c.v, k.v)) return {model::Status::Error, "inkling2: reading a cache back failed"};
         kv.push_back(std::move(k));
@@ -369,7 +462,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (m_.wedged()) return wedged();
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "inkling2: positions past the context"};
-    if (std::string e; !ensure_positions(positions, e)) return grow_failed(e);
+    if (std::string e; !ensure_positions(positions, e, 0)) return grow_failed(e);
     const core::OnDevice on_main(m_.device());
     cudaStreamSynchronize(stream_);
     if (lane_[1].stream) cudaStreamSynchronize(lane_[1].stream);   // the second card's caches stand on its stream
@@ -382,9 +475,26 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             kv[i].k.size() < run || kv[i].v.size() < run)
             return {model::Status::Error, "inkling2: a parked conversation has other caches"};
         const auto up = [&](void* dev, const core::ConversationBuffer& from) {
-            return from.visit(0, run, [&](const uint8_t* p, size_t n, size_t at) {
-                return basalt::core::device_copy((uint8_t*) dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
-            });
+            if (!m_.paged_kv()) {
+                return from.visit(0, run, [&](const uint8_t* p, size_t n, size_t at) {
+                    return basalt::core::device_copy((uint8_t*) dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+                });
+            }
+            const size_t cb = (size_t) cell_bytes();
+            const size_t blk_b = (size_t) kKvBlockSize * cb;
+            size_t off = 0;
+            for (int64_t pos = 0; pos < positions; pos += kKvBlockSize) {
+                const int32_t lb = (int32_t) (pos >> kKvBlockShift);
+                const int32_t pb = host_bt_[(size_t) lb];
+                const size_t chunk = (size_t) std::min<int64_t>(kKvBlockSize, positions - pos) * cb;
+                const bool ok = from.visit(off, chunk, [&](const uint8_t* p, size_t n, size_t seg_at) {
+                    return basalt::core::device_copy((uint8_t*) dev + (size_t) pb * blk_b + (seg_at - off), p, n,
+                                                     cudaMemcpyHostToDevice) == cudaSuccess;
+                });
+                if (!ok) return false;
+                off += chunk;
+            }
+            return true;
         };
         if (!up(c.k, kv[i].k) || !up(c.v, kv[i].v)) return {model::Status::Error, "inkling2: writing a cache back failed"};
         ++i;
@@ -404,12 +514,261 @@ model::Result Session::kv_back(int64_t positions) {
 }
 
 std::string Session::kv_pool_line() const {
+    if (m_.paged_kv() && m_.paged_mgr()) {
+        return m_.paged_mgr()->summary_line() + "; slot backs " + std::to_string(backed_) + " positions";
+    }
     char line[200];
     const core::KvPool& p = m_.kv_pool(0).pool;
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)",
                   (double) p.free() / 1048576.0, (double) p.budget() / 1048576.0, (long long) backed_,
                   (double) backing_bytes() / 1048576.0);
     return line;
+}
+
+namespace {
+constexpr uint32_t kPagedSnapMagic = 0x494E4B32u;   // 'INK2'
+struct PagedSnapHeader {
+    uint32_t magic = kPagedSnapMagic;
+    int64_t pos = 0;
+    uint32_t head_bytes = 0;
+    uint32_t n_regions = 0;
+    uint32_t n_dspark_kv = 0;
+};
+struct PagedSnapKvHeader {
+    int32_t format = 0;
+    int32_t page_size = 1;
+    int32_t heads = 0;
+    int32_t head_dim = 0;
+    int64_t cells = 0;
+    uint64_t k_bytes = 0;
+    uint64_t v_bytes = 0;
+    uint64_t k_scale_bytes = 0;
+    uint64_t v_scale_bytes = 0;
+};
+}  // namespace
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    if (!m_.paged_kv() || positions <= 0) return false;
+    const auto* src = dynamic_cast<const Session*>(&from);
+    return src != nullptr && &src->m_ == &m_ && src != this && !src->stale_ && positions <= src->backed_;
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    if (!m_.paged_kv()) return {model::Status::NotImplemented, "not paged"};
+    if (m_.wedged()) return wedged();
+    auto* src = dynamic_cast<Session*>(&from);
+    if (!src || &src->m_ != &m_ || src == this) return {model::Status::Error, "inkling2 paged-kv: invalid CoW source session"};
+    const core::OnDevice on(m_.device());
+    cudaStreamSynchronize(src->stream_);
+    cudaStreamSynchronize(stream_);
+    std::vector<int32_t> new_bt;
+    if (!m_.paged_mgr()->cow_fork_sequence(src->seq_id_, seq_id_, positions, new_bt))
+        return {model::Status::Error, "inkling2 paged-kv: CoW fork failed"};
+    host_bt_ = std::move(new_bt);
+    std::string err;
+    if (!upload_block_table(err)) return {model::Status::Error, err};
+    if (positions <= (int64_t) src->hist_.size()) hist_.assign(src->hist_.begin(), src->hist_.begin() + positions);
+    if (!ensure_positions(positions, err, positions)) return grow_failed(err);
+    if (dspark_.on()) {
+        std::vector<core::ConversationKv> dkv;
+        if (!src->dspark_.save_cells(dkv, positions, src->stream_))
+            return {model::Status::Error, "inkling2 paged-kv: reading source drafter cells failed"};
+        size_t idx = 0;
+        if (!dspark_.restore_cells(dkv, idx, positions, stream_))
+            return {model::Status::Error, "inkling2 paged-kv: restoring drafter cells failed"};
+    }
+    stale_ = false;
+    return {};
+}
+
+int64_t Session::paged_prefix_match(const int32_t* tokens, int64_t n_tokens) {
+    if (!m_.paged_kv() || !m_.paged_mgr() || !tokens || n_tokens < kKvBlockSize) return 0;
+    const core::PrefixMatch m = m_.paged_mgr()->match_prefix(tokens, n_tokens, /*require_snapshot=*/true);
+    return m.resumable_tokens;
+}
+
+model::Result Session::paged_prefix_restore(const int32_t* tokens, int64_t prefix_tokens) {
+    if (!m_.paged_kv() || !m_.paged_mgr()) return {model::Status::NotImplemented, "not paged"};
+    if (m_.wedged()) return wedged();
+    if (prefix_tokens <= 0 || (prefix_tokens % kKvBlockSize) != 0)
+        return {model::Status::Error, "inkling2 paged-kv: unaligned prefix restore"};
+    const core::PrefixMatch m = m_.paged_mgr()->match_prefix(tokens, prefix_tokens, /*require_snapshot=*/true);
+    if (m.resumable_tokens != prefix_tokens || !m.snapshot.payload || m.snapshot.payload->size() < sizeof(PagedSnapHeader))
+        return {model::Status::Refused, "inkling2 paged-kv: radix prefix evicted before restore"};
+    const auto& buf = *m.snapshot.payload;
+    PagedSnapHeader hdr{};
+    std::memcpy(&hdr, buf.data(), sizeof(hdr));
+    if (hdr.magic != kPagedSnapMagic || hdr.pos != prefix_tokens)
+        return {model::Status::Error, "inkling2 paged-kv: corrupt boundary snapshot"};
+
+    // Zero-copy attach physical KV blocks from the Radix Trie.
+    std::vector<int32_t> new_bt;
+    if (!m_.paged_mgr()->attach_prefix(seq_id_, tokens, prefix_tokens, new_bt))
+        return {model::Status::Refused, "inkling2 paged-kv: attach_prefix failed"};
+    host_bt_ = std::move(new_bt);
+    std::string err;
+    if (!upload_block_table(err)) return {model::Status::Error, err};
+    hist_.assign(tokens, tokens + prefix_tokens);
+    // Map sliding-window rings + DSpark full layer with zero new full-KV blocks and zero CoW.
+    if (!ensure_positions(prefix_tokens, err, prefix_tokens)) return grow_failed(err);
+
+    const core::OnDevice on(m_.device());
+    cudaStreamSynchronize(stream_);
+    core::RunningState rs;
+    if (model::Result rr = running_state(prefix_tokens, /*save=*/false, rs); !rr.ok()) return rr;
+    if (rs.regions.size() != hdr.n_regions)
+        return {model::Status::Error, "inkling2 paged-kv: snapshot region count mismatch"};
+
+    size_t off = sizeof(PagedSnapHeader);
+    if (off + hdr.head_bytes > buf.size()) return {model::Status::Error, "inkling2 paged-kv: truncated snapshot head"};
+    const uint8_t* head_ptr = hdr.head_bytes > 0 ? buf.data() + off : nullptr;
+    off += hdr.head_bytes;
+    for (uint32_t i = 0; i < hdr.n_regions; ++i) {
+        uint64_t rbytes = 0;
+        if (off + sizeof(rbytes) > buf.size()) return {model::Status::Error, "inkling2 paged-kv: truncated region header"};
+        std::memcpy(&rbytes, buf.data() + off, sizeof(rbytes));
+        off += sizeof(rbytes);
+        if (rbytes != rs.regions[i].bytes || off + rbytes > buf.size())
+            return {model::Status::Error, "inkling2 paged-kv: snapshot region size mismatch"};
+        if (basalt::core::device_copy(rs.regions[i].dev, buf.data() + off, (size_t) rbytes, cudaMemcpyHostToDevice) != cudaSuccess)
+            return {model::Status::Error, "inkling2 paged-kv: uploading boundary ring state failed"};
+        off += (size_t) rbytes;
+    }
+    if (model::Result rr = running_restored(prefix_tokens, head_ptr); !rr.ok()) return rr;
+
+    if (dspark_.on() && hdr.n_dspark_kv > 0) {
+        std::vector<core::ConversationKv> dkv;
+        dkv.reserve(hdr.n_dspark_kv);
+        for (uint32_t i = 0; i < hdr.n_dspark_kv; ++i) {
+            PagedSnapKvHeader kh{};
+            if (off + sizeof(kh) > buf.size()) return {model::Status::Error, "inkling2 paged-kv: truncated drafter header"};
+            std::memcpy(&kh, buf.data() + off, sizeof(kh));
+            off += sizeof(kh);
+            if (off + kh.k_bytes + kh.v_bytes + kh.k_scale_bytes + kh.v_scale_bytes > buf.size())
+                return {model::Status::Error, "inkling2 paged-kv: truncated drafter KV"};
+            core::ConversationKv item;
+            item.format = kh.format;
+            item.page_size = kh.page_size;
+            item.heads = kh.heads;
+            item.head_dim = kh.head_dim;
+            item.cells = kh.cells;
+            item.k.resize_for_overwrite((size_t) kh.k_bytes);
+            item.v.resize_for_overwrite((size_t) kh.v_bytes);
+            item.k.visit(0, (size_t) kh.k_bytes, [&](uint8_t* dst, size_t n, size_t at) {
+                std::memcpy(dst, buf.data() + off + at, n); return true;
+            });
+            off += (size_t) kh.k_bytes;
+            item.v.visit(0, (size_t) kh.v_bytes, [&](uint8_t* dst, size_t n, size_t at) {
+                std::memcpy(dst, buf.data() + off + at, n); return true;
+            });
+            off += (size_t) kh.v_bytes;
+            if (kh.k_scale_bytes > 0) {
+                item.k_scale.resize_for_overwrite((size_t) kh.k_scale_bytes);
+                item.k_scale.visit(0, (size_t) kh.k_scale_bytes, [&](uint8_t* dst, size_t n, size_t at) {
+                    std::memcpy(dst, buf.data() + off + at, n); return true;
+                });
+                off += (size_t) kh.k_scale_bytes;
+            }
+            if (kh.v_scale_bytes > 0) {
+                item.v_scale.resize_for_overwrite((size_t) kh.v_scale_bytes);
+                item.v_scale.visit(0, (size_t) kh.v_scale_bytes, [&](uint8_t* dst, size_t n, size_t at) {
+                    std::memcpy(dst, buf.data() + off + at, n); return true;
+                });
+                off += (size_t) kh.v_scale_bytes;
+            }
+            dkv.push_back(std::move(item));
+        }
+        size_t idx = 0;
+        if (!dspark_.restore_cells(dkv, idx, prefix_tokens, stream_))
+            return {model::Status::Error, "inkling2 paged-kv: restoring drafter snapshot failed"};
+    }
+    stale_ = false;
+    count_backed();
+    return {};
+}
+
+void Session::paged_prefix_commit(const int32_t* tokens, int64_t n_tokens) {
+    if (!m_.paged_kv() || !m_.paged_mgr() || !tokens || stale_ || m_.wedged()) return;
+    const int64_t pos = (n_tokens / kKvBlockSize) * kKvBlockSize;
+    if (pos < kKvBlockSize || pos > (int64_t) hist_.size() || (int64_t) hist_.size() - pos > kWindowRows) return;
+    const core::OnDevice on(m_.device());
+    cudaStreamSynchronize(stream_);
+
+    core::RunningState rs;
+    if (!running_state(pos, /*save=*/true, rs).ok()) return;
+    std::vector<core::ConversationKv> dkv;
+    if (dspark_.on() && !dspark_.save_cells(dkv, pos, stream_)) return;
+
+    size_t total = sizeof(PagedSnapHeader) + rs.head.size();
+    for (const auto& reg : rs.regions) total += sizeof(uint64_t) + reg.bytes;
+    for (const auto& item : dkv) total += sizeof(PagedSnapKvHeader) + item.k.size() + item.v.size() + item.k_scale.size() + item.v_scale.size();
+
+    auto payload = std::make_shared<std::vector<uint8_t>>(total);
+    uint8_t* dst = payload->data();
+    size_t off = 0;
+    PagedSnapHeader hdr;
+    hdr.pos = pos;
+    hdr.head_bytes = (uint32_t) rs.head.size();
+    hdr.n_regions = (uint32_t) rs.regions.size();
+    hdr.n_dspark_kv = (uint32_t) dkv.size();
+    std::memcpy(dst + off, &hdr, sizeof(hdr));
+    off += sizeof(hdr);
+    if (!rs.head.empty()) {
+        std::memcpy(dst + off, rs.head.data(), rs.head.size());
+        off += rs.head.size();
+    }
+    for (const auto& reg : rs.regions) {
+        const uint64_t rb = (uint64_t) reg.bytes;
+        std::memcpy(dst + off, &rb, sizeof(rb));
+        off += sizeof(rb);
+        if (basalt::core::device_copy(dst + off, reg.dev, reg.bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+        off += reg.bytes;
+    }
+    for (const auto& item : dkv) {
+        PagedSnapKvHeader kh;
+        kh.format = item.format;
+        kh.page_size = item.page_size;
+        kh.heads = item.heads;
+        kh.head_dim = item.head_dim;
+        kh.cells = item.cells;
+        kh.k_bytes = (uint64_t) item.k.size();
+        kh.v_bytes = (uint64_t) item.v.size();
+        kh.k_scale_bytes = (uint64_t) item.k_scale.size();
+        kh.v_scale_bytes = (uint64_t) item.v_scale.size();
+        std::memcpy(dst + off, &kh, sizeof(kh));
+        off += sizeof(kh);
+        item.k.visit(0, item.k.size(), [&](const uint8_t* src_p, size_t n, size_t at) {
+            std::memcpy(dst + off + at, src_p, n); return true;
+        });
+        off += item.k.size();
+        item.v.visit(0, item.v.size(), [&](const uint8_t* src_p, size_t n, size_t at) {
+            std::memcpy(dst + off + at, src_p, n); return true;
+        });
+        off += item.v.size();
+        if (item.k_scale.size() > 0) {
+            item.k_scale.visit(0, item.k_scale.size(), [&](const uint8_t* src_p, size_t n, size_t at) {
+                std::memcpy(dst + off + at, src_p, n); return true;
+            });
+            off += item.k_scale.size();
+        }
+        if (item.v_scale.size() > 0) {
+            item.v_scale.visit(0, item.v_scale.size(), [&](const uint8_t* src_p, size_t n, size_t at) {
+                std::memcpy(dst + off + at, src_p, n); return true;
+            });
+            off += item.v_scale.size();
+        }
+    }
+
+    core::BoundarySnapshot snap;
+    snap.pos = pos;
+    snap.payload = std::move(payload);
+    m_.paged_mgr()->commit_prefix(seq_id_, tokens, pos, &snap);
+    std::vector<int32_t> canon_bt = m_.paged_mgr()->block_table(seq_id_);
+    if (canon_bt != host_bt_) {
+        host_bt_ = std::move(canon_bt);
+        std::string dummy;
+        (void) upload_block_table(dummy);
+    }
 }
 
 // The RAM experts want the card back (InklingModel::copy_room_wanted), this slot's caches grown to `positions` first.

@@ -268,11 +268,11 @@ public:
     model::Result grow_failed(const std::string& err) const {
         return {m_.wedged() ? model::Status::Error : model::Status::Refused, "inkling2: " + err};
     }
-    bool ensure_positions(int64_t positions, std::string& err);
+    bool ensure_positions(int64_t positions, std::string& err, int64_t write_from = -1);
     // The most rows a prompt read takes as decode windows (a longer one runs the prompt path).
     int window_read() const { return m_.has_spill() ? kSpillWindowRead : kChunkRead; }
-    // The positions a grow maps at once: an allocation granule of a full visit's cache.
-    int64_t kv_step() const { return std::max<int64_t>(1, (int64_t) (core::vmm::granularity() / cell_bytes())); }
+    // The positions a grow maps at once: block size in paged mode, else a VMM allocation granule.
+    int64_t kv_step() const { return m_.paged_kv() ? (int64_t) kKvBlockSize : std::max<int64_t>(1, (int64_t) (core::vmm::granularity() / cell_bytes())); }
     // The positions the caches stay backed for from start to end: one grow step (the pool counts one a slot).
     int64_t kv_floor() const { return std::min<int64_t>(kv_step(), m_.context()); }
     // The device bytes the pooled caches (the visits' and the drafter's) back now, on card `card` or on every card.
@@ -318,6 +318,13 @@ public:
     size_t cells_bytes(int64_t positions) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    bool copies_cells() const override { return m_.paged_kv(); }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
+    bool paged_kv_enabled() const override { return m_.paged_kv(); }
+    int64_t paged_prefix_match(const int32_t* tokens, int64_t n_tokens) override;
+    model::Result paged_prefix_restore(const int32_t* tokens, int64_t prefix_tokens) override;
+    void paged_prefix_commit(const int32_t* tokens, int64_t n_tokens) override;
 
     std::vector<CardKv> kv_by_card() const override {   // the rings are in the pool
         std::vector<CardKv> out{{m_.card_device(0), backing_on(0)}};
@@ -458,6 +465,15 @@ private:
     int64_t backed_ = 0;
     bool holding_ = false;        // the slot holds a conversation, counted in InklingModel::slots_holding
     uint64_t graph_room_ = 0;     // its window graphs' bytes counted in the room while it does (the slots past the first)
+    // Paged-KV per-session block table (--paged-kv)
+    int32_t seq_id_ = -1;
+    int32_t* block_table_d_ = nullptr;
+    int32_t* block_table_h_ = nullptr;
+    int32_t block_table_cap_ = 0;
+    std::vector<int32_t> host_bt_;
+    int32_t shared_prefix_keys_ = 0;   // cascade attention: common paged prefix across batch segments
+    bool upload_block_table(std::string& err);
+    bool apply_cow_ops(const std::vector<core::CopyOnWriteOp>& ops, std::string& err);
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     int32_t *pick_all_ = nullptr, *pick_all_h_ = nullptr;   // a greedy batch window's picks of every row (the leader's)
     cudaEvent_t stage_ev_[kStage] = {};

@@ -108,6 +108,7 @@ bool Shared::alloc_scratch(InklingModel& m, Scratch& x, int dev, bool first, std
 }
 
 Session::~Session() {
+    if (m_.paged_kv() && seq_id_ >= 0 && m_.paged_mgr()) m_.paged_mgr()->release_sequence(seq_id_);
     if (sh_) std::erase(sh_->heat_sessions, this);
     if (stream_) cudaStreamSynchronize(stream_);
     if (lane_[1].stream) cudaStreamSynchronize(lane_[1].stream);
@@ -247,6 +248,25 @@ bool Session::init(std::string& err) {
     for (const Visit& v : g_.visits) max_slot = std::max(max_slot, v.slot);
     vc_.assign((size_t) max_slot + 1, VisitCache{});
     slot_card_.assign(vc_.size(), 0);
+    if (m_.paged_kv()) {
+        seq_id_ = m_.next_seq_id();
+        block_table_cap_ = (int32_t) ((ctx + kKvBlockSize - 1) / kKvBlockSize);
+        cudaSetDevice(m_.device());
+        void* btd = nullptr;
+        if (cudaMalloc(&btd, (size_t) block_table_cap_ * sizeof(int32_t)) != cudaSuccess) ok = false;
+        else {
+            cudaMemset(btd, 0, (size_t) block_table_cap_ * sizeof(int32_t));
+            bufs_.push_back({m_.device(), btd});
+            block_table_d_ = static_cast<int32_t*>(btd);
+        }
+        void* bth = nullptr;
+        if (ok && cudaMallocHost(&bth, (size_t) block_table_cap_ * sizeof(int32_t)) != cudaSuccess) ok = false;
+        else if (bth) {
+            std::memset(bth, 0, (size_t) block_table_cap_ * sizeof(int32_t));
+            pinned_.push_back(bth);
+            block_table_h_ = static_cast<int32_t*>(bth);
+        }
+    }
     for (const Visit& v : g_.visits) {
         VisitCache& c = vc_[(size_t) v.slot];
         slot_card_[(size_t) v.slot] = m_.card_of(v.layer);
@@ -254,10 +274,18 @@ bool Session::init(std::string& err) {
         c.ring = g_.swa[(size_t) v.layer];
         c.cap = visit_cells(c.ring, (int64_t) g_.window, ctx);
         const size_t bytes = (size_t) kKvHeads * (size_t) c.cap * visit_row_bytes(c.ring);
-        if (!c.ring) {   // the range of the whole context reserved, backed from the card's KV pool as the conversation grows
-            core::PooledKv& pk = pooled_[slot_card_[(size_t) v.slot]];
-            for (int j = 0; j < 2 && ok; ++j)
-                if (!((j ? c.v : c.k) = pk.add(bytes / (size_t) c.cap, c.cap, err))) ok = false;
+        if (!c.ring) {
+            if (m_.paged_kv()) {
+                const int fi = m_.full_visit_index(v.slot);
+                c.k = m_.paged_k(fi);
+                c.v = m_.paged_v(fi);
+                c.cap = (int64_t) m_.paged_num_blocks() * kKvBlockSize;
+                c.block_table = block_table_d_;
+            } else {   // the range of the whole context reserved, backed from the card's KV pool as the conversation grows
+                core::PooledKv& pk = pooled_[slot_card_[(size_t) v.slot]];
+                for (int j = 0; j < 2 && ok; ++j)
+                    if (!((j ? c.v : c.k) = pk.add(bytes / (size_t) c.cap, c.cap, err))) ok = false;
+            }
         } else {
             c.k = alloc(bytes, ok);
             c.v = alloc(bytes, ok);

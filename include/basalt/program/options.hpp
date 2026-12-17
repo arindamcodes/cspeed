@@ -88,7 +88,10 @@ struct CommonOptions {
     /// --more-samplers on|off: --serve takes a request's tfs, typ, top_a, xtc, dyna and sm keys.  Off (the default)
     /// a request that sets one of them to more than off is refused, naming the flag.
     bool more_samplers = false;
-    int64_t kv_floor = 0;              ///< --kv-pool: 0 (on) the KV pool grows and shrinks with its conversations; N tokens (or core::kKvFloorFull) of it are held from start and never trimmed
+    int64_t kv_floor = 0;
+    bool paged_kv = false;             ///< --paged-kv: MAX-style paged KV attention + Radix Trie prefix cache
+    std::string paged_kv_eviction = "lru"; ///< --paged-kv-eviction: lru or lfu
+    int64_t paged_kv_blocks = 0;       ///< --paged-kv-blocks: 0 = auto              ///< --kv-pool: 0 (on) the KV pool grows and shrinks with its conversations; N tokens (or core::kKvFloorFull) of it are held from start and never trimmed
     /// --serve runs up to this many sequences at once, one token each per batch window (0 = off).  A request
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
     /// continues in slot <slot> of the batch windows (`BT <slot> <id> [<id> ...]` lines, then `BDONE <slot> ...`).

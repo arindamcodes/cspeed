@@ -13,7 +13,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     const int64_t loaned_before = m_.loaned();
     if (heat_tally_) settle_window(r.pos);
     if (r.pos == 0 && !restart_positions(r.n_tokens, 0)) return wedged();
-    if (!ensure_positions(r.pos + r.n_tokens, err)) return grow_failed(err);
+    if (!ensure_positions(r.pos + r.n_tokens, err, r.pos)) return grow_failed(err);
     if (heat_tally_) {   // the placement changes due at this position, before any row at or past it runs
         // a request whose part was read in windows (a short one) never went through prefill_chunk, so its start is
         // here: no rebalance scheduled yet, or one past a rewind
@@ -111,7 +111,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         err = stale().message;
         return false;
     }
-    return ensure_positions(r.pos + r.n_tokens, err);
+    return ensure_positions(r.pos + r.n_tokens, err, r.pos);
 }
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
@@ -124,6 +124,23 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     key.push_back((uint64_t) stage(v.w.tokens.data(), nullptr, v.w.rows, 0, v.w.positions.data(), &wsegs));
     const int m_rows = max_seg_rows * (kHeads / kKvHeads);
     key.push_back((uint64_t) (m_rows > 16 ? (m_rows + 31) / 32 : 0));
+    shared_prefix_keys_ = 0;
+    if (m_.paged_kv() && v.n >= 2 && !v.w.positions.empty()) {
+        const auto& s0 = *static_cast<const Session*>(v.ss[0]);
+        size_t common_blks = s0.host_bt_.size();
+        for (int i = 1; i < v.n && common_blks > 0; ++i) {
+            const auto& si = *static_cast<const Session*>(v.ss[i]);
+            common_blks = std::min(common_blks, si.host_bt_.size());
+            size_t match = 0;
+            while (match < common_blks && s0.host_bt_[match] == si.host_bt_[match] && s0.host_bt_[match] >= 0) ++match;
+            common_blks = match;
+        }
+        int32_t min_pos = v.w.positions[0];
+        for (int32_t p : v.w.positions) min_pos = std::min(min_pos, p);
+        const int32_t spk = std::min<int32_t>((int32_t) common_blks * kKvBlockSize, std::max<int32_t>(0, min_pos)) & ~63;
+        if (spk >= 256) shared_prefix_keys_ = spk;
+    }
+    key.push_back((uint64_t) (shared_prefix_keys_ >> 6));
     key.push_back(cpu_ = cpu_layers());
     if (cpu_) sh_->cpu->wake();
     if (!check(err)) return false;

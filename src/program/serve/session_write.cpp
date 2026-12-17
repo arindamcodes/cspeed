@@ -414,6 +414,8 @@ bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, co
         return true;
     }
     keep_check(std::move(c));
+    if (session().paged_kv_enabled() && req_imgs.empty() && to >= 32)
+        session().paged_prefix_commit(ids.data(), to);
     return true;
 }
 

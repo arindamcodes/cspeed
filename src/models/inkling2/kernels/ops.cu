@@ -260,7 +260,7 @@ __global__ void __launch_bounds__(kThreads) attn_prepare_kernel(AttnPrep a) {
         ss = warp_sum(ss);
         const float f = which == 0 ? fminf(a.qk_clip / (sqrtf(ss) + 1e-6f), 1.f) : rsqrtf(ss / (float) kHeadDim + a.eps);
         float scale[2] = {};
-        const int64_t cell = p % a.cap;
+        const int64_t cell = a.block_table ? (((int64_t) a.block_table[p >> kKvBlockShift] << kKvBlockShift) | (p & kKvBlockMask)) : (p % a.cap);
         const size_t row_bytes = (size_t) kv_cache_row_bytes(a.fp8, a.int8, a.nvfp4);
         void* cache = which ? a.v_cache : a.k_cache;
         if (a.nvfp4) {
@@ -689,6 +689,17 @@ void expert_prefetch(const int32_t* ids, int n, const unsigned long long* blobs,
     if (n > kPrefetchMax || bytes == 0 || bytes % 16) throw std::runtime_error("inkling2 expert_prefetch: experts or bytes");
     expert_prefetch_kernel<<<kPrefetchBlocks, kPrefetchThreads, 0, (cudaStream_t) stream>>>(ids, n, blobs, bytes, sink);
     check("expert_prefetch");
+}
+
+void copy_kv_block_pair(void* k_pool, void* v_pool, int32_t src_block, int32_t dst_block, int row_bytes, void* stream) {
+    const size_t blk_bytes = (size_t) kKvBlockSize * kKvHeads * (size_t) row_bytes;
+    const size_t src_off = (size_t) src_block * blk_bytes;
+    const size_t dst_off = (size_t) dst_block * blk_bytes;
+    cudaStream_t s = (cudaStream_t) stream;
+    cudaMemcpyAsync(static_cast<uint8_t*>(k_pool) + dst_off, static_cast<const uint8_t*>(k_pool) + src_off,
+                    blk_bytes, cudaMemcpyDeviceToDevice, s);
+    cudaMemcpyAsync(static_cast<uint8_t*>(v_pool) + dst_off, static_cast<const uint8_t*>(v_pool) + src_off,
+                    blk_bytes, cudaMemcpyDeviceToDevice, s);
 }
 
 }  // namespace basalt::models::inkling2

@@ -37,7 +37,7 @@ __device__ __forceinline__ void mma_copy16(void* dst, const void* src, bool vali
 }
 
 __device__ __forceinline__ void mma_prefetch(MmaRawTile& raw, const uint8_t* kc, const uint8_t* vc,
-                                            int tile, int hi, int g, int64_t cap, int tid) {
+                                            int tile, int hi, int g, int64_t cap, int tid, const int32_t* bt = nullptr) {
     constexpr int pieces = kHeadDim / 16;
     constexpr int keys_per_pass = kWarps * 32 / pieces;
     const int piece = tid % pieces;
@@ -48,7 +48,7 @@ __device__ __forceinline__ void mma_prefetch(MmaRawTile& raw, const uint8_t* kc,
         for (int j = tid / pieces; j < kTile; j += keys_per_pass) {
             const int key = tile + j;
             const bool valid = whole || key < hi;
-            const int64_t cell = !valid ? 0 : unwrapped ? key : key % cap;
+            const int64_t cell = !valid ? 0 : bt ? (((int64_t) bt[key >> kKvBlockShift] << kKvBlockShift) | (key & kKvBlockMask)) : unwrapped ? key : key % cap;
             const size_t offset = ((size_t) cell * kKvHeads + g) * kKvInt8RowBytes;
             mma_copy16(&raw.code[0][j][piece], kc + offset + 16 * piece, valid);
             mma_copy16(&raw.code[1][j][piece], vc + offset + 16 * piece, valid);
@@ -115,7 +115,7 @@ struct MmaRegisterTile {
 };
 
 __device__ __forceinline__ MmaRegisterTile mma_load_register_tile(const uint8_t* kc, const uint8_t* vc,
-                                                                 int tile, int hi, int g, int64_t cap, int tid) {
+                                                                 int tile, int hi, int g, int64_t cap, int tid, const int32_t* bt = nullptr) {
     MmaRegisterTile result{};
     const int piece = tid % kMmaPieces;
     const bool unwrapped = hi <= cap;
@@ -123,7 +123,7 @@ __device__ __forceinline__ MmaRegisterTile mma_load_register_tile(const uint8_t*
     for (int pass = 0; pass < kMmaPasses; ++pass) {
         const int key = tile + tid / kMmaPieces + pass * kMmaKeysPerPass;
         if (key < hi) {
-            const int64_t cell = unwrapped ? key : key % cap;
+            const int64_t cell = bt ? (((int64_t) bt[key >> kKvBlockShift] << kKvBlockShift) | (key & kKvBlockMask)) : unwrapped ? key : key % cap;
             const size_t offset = ((size_t) cell * kKvHeads + g) * kKvInt8RowBytes;
             result.code[0][pass] = *reinterpret_cast<const uint4*>(kc + offset + 16 * piece);
             result.code[1][pass] = *reinterpret_cast<const uint4*>(vc + offset + 16 * piece);
@@ -159,7 +159,7 @@ struct alignas(16) MmaSmem {
 
 template <int Slabs, bool Direct = false>
 __device__ __forceinline__ void attn_mma_slice(const AttnArgs& a, int first, int end, int g, int lo, int hi, int s, int z,
-                                               const uint8_t* kc, const uint8_t* vc, MmaSmem<Slabs>& sm,
+                                               const uint8_t* kc, const uint8_t* vc, const int32_t* bt, MmaSmem<Slabs>& sm,
                                                MmaRawTile* raw, MmaVTile* alternate_v, int stages, bool primed,
                                                float* part_ml, float* part_acc, int tid) {
     using namespace attn_mma;
@@ -191,10 +191,10 @@ __device__ __forceinline__ void attn_mma_slice(const AttnArgs& a, int first, int
     const float* qb = query(score_m + lane_row + 8);
     MmaRegisterTile next{};
     if constexpr (Direct) {
-        next = mma_load_register_tile(kc, vc, lo, hi, g, a.cap, tid);
+        next = mma_load_register_tile(kc, vc, lo, hi, g, a.cap, tid, bt);
     } else {
         for (int ahead = primed ? 1 : 0; ahead < stages - 1; ++ahead)
-            mma_prefetch(raw[ahead], kc, vc, lo + ahead * kTile, hi, g, a.cap, tid);
+            mma_prefetch(raw[ahead], kc, vc, lo + ahead * kTile, hi, g, a.cap, tid, bt);
     }
     unsigned q_frag[kHeadDim / 16][4];
 #pragma unroll
@@ -211,11 +211,11 @@ __device__ __forceinline__ void attn_mma_slice(const AttnArgs& a, int first, int
         MmaVTile& v = alternate_v && odd ? *alternate_v : sm.v;
         if constexpr (Direct) {
             const MmaRegisterTile current_tile = next;
-            if (tile + kTile < hi) next = mma_load_register_tile(kc, vc, tile + kTile, hi, g, a.cap, tid);
+            if (tile + kTile < hi) next = mma_load_register_tile(kc, vc, tile + kTile, hi, g, a.cap, tid, bt);
             mma_expand(current_tile, sm.k, sm.ksc, v, tid);
         } else {
             if (!primed || stages > 1 || tile != lo)
-                mma_prefetch(raw[future], kc, vc, tile + (stages - 1) * kTile, hi, g, a.cap, tid);
+                mma_prefetch(raw[future], kc, vc, tile + (stages - 1) * kTile, hi, g, a.cap, tid, bt);
             mma_wait(stages - 1);
             // Each thread consumes its own copies; the value scale's copying lane broadcasts inside its warp.
             mma_expand(raw[current], sm.k, sm.ksc, v, tid);
@@ -376,12 +376,13 @@ __global__ void __launch_bounds__(kWarps * 32, Registers ? kRegisterResident : 2
     const int end = batched ? at.row0[seg + 1] : rows;
     const auto* kc = static_cast<const uint8_t*>(batched ? a.seg.c[seg].k : a.k_cache);
     const auto* vc = static_cast<const uint8_t*>(batched ? a.seg.c[seg].v : a.v_cache);
+    const int32_t* bt = batched ? a.seg.c[seg].block_table : a.block_table;
     int primed_tile = -1;
     if constexpr (Narrow && !Direct && !Registers) {
         // Only the already committed, unwrapped prefix is safe to touch before the prepare wait.
         const int tile = blockIdx.z * prime_span;
-        if (prime_span > 0 && tile + kTile < a.min_full_keys && tile + kTile <= a.cap) {
-            mma_prefetch(raw[0], kc, vc, tile, tile + kTile, g, a.cap, threadIdx.x);
+        if (prime_span > 0 && tile + kTile < a.min_full_keys && (bt != nullptr || tile + kTile <= a.cap)) {
+            mma_prefetch(raw[0], kc, vc, tile, tile + kTile, g, a.cap, threadIdx.x, bt);
             primed_tile = tile;
         }
     }
@@ -394,7 +395,7 @@ __global__ void __launch_bounds__(kWarps * 32, Registers ? kRegisterResident : 2
         auto& sm = *reinterpret_cast<MmaSmem<1>*>(smem_raw);
         for (int s = blockIdx.z; s < splits; s += gridDim.z) {
             const int lo = s * span, hi = min(n, lo + span);
-            attn_mma_slice<1, true>(a, begin, begin + 1, g, lo, hi, s, z, kc, vc, sm, nullptr,
+            attn_mma_slice<1, true>(a, begin, begin + 1, g, lo, hi, s, z, kc, vc, bt, sm, nullptr,
                                     alternate_v, 0, false, part_ml, part_acc, threadIdx.x);
         }
     } else {
@@ -421,14 +422,14 @@ __global__ void __launch_bounds__(kWarps * 32, Registers ? kRegisterResident : 2
             primed_tile = -1;
             if constexpr (MaxSlabs == 2) {
                 if ((last - first) * kGroup > kMmaRows) {
-                    attn_mma_slice<2, Registers>(a, first, last, g, lo, hi, s, z, kc, vc,
+                    attn_mma_slice<2, Registers>(a, first, last, g, lo, hi, s, z, kc, vc, bt,
                                                  *reinterpret_cast<MmaSmem<2>*>(smem_raw), raw, alternate_v, stages, primed,
                                                  part_ml, part_acc, threadIdx.x);
                     first = last;
                     continue;
                 }
             }
-            attn_mma_slice<1, Registers>(a, first, last, g, lo, hi, s, z, kc, vc, *reinterpret_cast<MmaSmem<1>*>(smem_raw),
+            attn_mma_slice<1, Registers>(a, first, last, g, lo, hi, s, z, kc, vc, bt, *reinterpret_cast<MmaSmem<1>*>(smem_raw),
                                          raw, alternate_v, stages, primed, part_ml, part_acc, threadIdx.x);
             first = last;
         }
@@ -487,7 +488,7 @@ __global__ void __launch_bounds__(32) attn_combine_kernel(AttnArgs a, int z, int
         }
     } else {
         const int span = span_of(n, a.int8 ? c_slices : kMaxSplits);
-        const int splits = mma_z > 0 ? min(mma_z, (n + 63) / 64) : (n + span - 1) / span;
+        const int splits = a.cascade_splits > 0 ? a.cascade_splits : (mma_z > 0 ? min(mma_z, (n + 63) / 64) : (n + span - 1) / span);
         float mlane = t;
         for (int s = lane; s < splits; s += 32) {
             const float2 ml = *reinterpret_cast<const float2*>(part_ml + (base + s) * 2);

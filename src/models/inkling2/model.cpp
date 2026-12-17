@@ -750,6 +750,86 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                       (double) dense / (double) kGiB, (double) experts / (double) kGiB,
                       embd_host_ ? "host memory" : "VRAM",
                       (double) (n_vocab * n_embd * 2) / (double) kGiB);
+    if (req.paged_kv) {
+        if (cut_ > 0) return fail("--paged-kv currently supports single-card mode only");
+        int max_slot = 0;
+        for (const Visit& v : g.visits) max_slot = std::max(max_slot, v.slot);
+        full_visit_idx_.assign((size_t) max_slot + 1, -1);
+        int n_full = 0;
+        for (const Visit& v : g.visits) {
+            if (!g.swa[(size_t) v.layer] && full_visit_idx_[(size_t) v.slot] < 0)
+                full_visit_idx_[(size_t) v.slot] = n_full++;
+        }
+        paged_row_bytes_ = kv_cache_row_bytes(fp8_, int8_, nvfp4_);
+        const uint64_t blk_bytes_visit = (uint64_t) kKvBlockSize * kKvHeads * (uint64_t) paged_row_bytes_;
+        const uint64_t blk_bytes_all = (uint64_t) n_full * 2ull * blk_bytes_visit;
+        const uint64_t gran = core::vmm::granularity();
+        const uint64_t ring_one = session_ring_bytes(g, ctx_, fp8_, int8_, nvfp4_, 0, 0);
+        const uint64_t dspark_one = dspark_ ? dspark_pool_bytes(pack_, std::min<int64_t>(ctx_, 32768), gran, int8_) : 0;
+        const int n_slots = this->sessions();
+        const uint64_t budget = kv_pool_[0].pool.budget();
+        // Keep room in kv_pool_[0] for active slots' sliding-window rings + DSpark drafter full-layer cache.
+        const uint64_t min_non_paged = ring_one + dspark_one;
+        const uint64_t ideal_non_paged = (uint64_t) n_slots * ring_one + (uint64_t) std::min(n_slots, 4) * dspark_one;
+        const uint64_t non_paged_keep = budget > ideal_non_paged + blk_bytes_all * (uint64_t) ((ctx_ + kKvBlockSize - 1) / kKvBlockSize)
+                                            ? ideal_non_paged
+                                            : std::min(budget, min_non_paged);
+        const uint64_t avail_paged = budget > non_paged_keep ? budget - non_paged_keep : 0;
+        const int32_t min_blocks = (int32_t) ((ctx_ + kKvBlockSize - 1) / kKvBlockSize);
+        const int32_t max_blocks = (int32_t) (avail_paged / blk_bytes_all);
+        int32_t want_blocks = 0;
+        if (req.paged_kv_blocks > 0) {
+            if (req.paged_kv_blocks < min_blocks)
+                return fail("--paged-kv-blocks " + std::to_string(req.paged_kv_blocks) +
+                            " is below the " + std::to_string(min_blocks) + " blocks needed for --max-context " + std::to_string(ctx_));
+            if (req.paged_kv_blocks > max_blocks)
+                return fail("--paged-kv-blocks " + std::to_string(req.paged_kv_blocks) +
+                            " exceeds the " + std::to_string(max_blocks) + " blocks that fit in the KV pool");
+            want_blocks = (int32_t) req.paged_kv_blocks;
+        } else {
+            if (max_blocks < min_blocks)
+                return fail("--paged-kv needs at least " + std::to_string(min_blocks) +
+                            " blocks for --max-context " + std::to_string(ctx_) + " (" + std::to_string(max_blocks) + " fit)");
+            // Leave 15% headroom for graphs/dynamic allocations when all experts are resident; cap tighter when spilling.
+            const int32_t cap_blocks = has_spill_ ? std::min(max_blocks, min_blocks * 2) : (int32_t) ((int64_t) max_blocks * 85 / 100);
+            want_blocks = std::max(min_blocks, cap_blocks);
+        }
+        const size_t slab_bytes = (size_t) want_blocks * blk_bytes_visit;
+        paged_k_.assign((size_t) n_full, nullptr);
+        paged_v_.assign((size_t) n_full, nullptr);
+        cudaSetDevice(device_);
+        for (int fi = 0; fi < n_full; ++fi) {
+            void *kp = nullptr, *vp = nullptr;
+            if (cudaMalloc(&kp, slab_bytes) != cudaSuccess || cudaMalloc(&vp, slab_bytes) != cudaSuccess) {
+                if (kp) cudaFree(kp);
+                if (vp) cudaFree(vp);
+                return fail("--paged-kv: out of VRAM allocating paged KV slabs");
+            }
+            cudaMemset(kp, 0, slab_bytes);
+            cudaMemset(vp, 0, slab_bytes);
+            dev_.push_back(kp);
+            dev_.push_back(vp);
+            paged_k_[(size_t) fi] = kp;
+            paged_v_[(size_t) fi] = vp;
+        }
+        const uint64_t total_paged_bytes = (uint64_t) want_blocks * blk_bytes_all;
+        kv_pool_[0].pool.set_budget(budget > total_paged_bytes ? budget - total_paged_bytes : 0);
+        core::PagedKvConfig pcfg;
+        pcfg.block_size = kKvBlockSize;
+        pcfg.num_blocks = want_blocks;
+        pcfg.eviction = (req.paged_kv_eviction == "lfu") ? core::PagedEvictionPolicy::Lfu : core::PagedEvictionPolicy::Lru;
+        pcfg.enable_prefix_cache = true;
+        pcfg.enable_cow = true;
+        paged_mgr_ = std::make_unique<core::PagedKVCacheManager>(pcfg);
+        paged_num_blocks_ = want_blocks;
+        paged_kv_ = true;
+        basalt::log::info("basalt inkling2",
+                          "paged-kv enabled (MAX-style): %d physical blocks (%lld tokens, %.0f MiB, block_size=%d, eviction=%s, "
+                          "radix-trie+CoW; %.0f MiB left for sliding-window rings/drafter)",
+                          want_blocks, (long long) want_blocks * kKvBlockSize, (double) total_paged_bytes / (double) kMiB,
+                          kKvBlockSize, core::paged_eviction_name(pcfg.eviction),
+                          (double) kv_pool_[0].pool.budget() / (double) kMiB);
+    }
     model::Result r;
     for (int i = 0; r.ok() && i < this->sessions(); ++i) {
         std::unique_ptr<model::ModelSession> s = make_session(*this, err);

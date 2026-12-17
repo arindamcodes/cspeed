@@ -253,6 +253,12 @@ script-filter.doc = {type = "`off`, `auto`, `ban-cjk`, `ban-latin`", default = "
 more-samplers.flag = {value = "on|off", type = "choice", choices = ["on", "off"], default = "off", error = "--more-samplers: on or off"}
 more-samplers.help = "--serve: a request may set tfs, typ, top_a, xtc, dyna and sm (koboldcpp's tail\nfilters and dynamic temperature; top_k 1..64).  Default off: such a request is refused"
 kv-pool.flag = {value = "on|full|N", type = "custom", default = "on"}
+paged-kv.flag = {models = ["inkling2"]}
+paged-kv.help = "enable Modular MAX-style PagedKVCacheManager (32-token blocks, Radix Trie prefix cache, CoW fork, LRU/LFU eviction)"
+paged-kv-eviction.flag = {value = "lru|lfu", type = "choice", choices = ["lru", "lfu"], default = "lru", error = "--paged-kv-eviction: lru or lfu", models = ["inkling2"]}
+paged-kv-eviction.help = "eviction policy for unreferenced Radix Trie leaves under --paged-kv: lru (default) or lfu"
+paged-kv-blocks.flag = {value = "N", type = "i64", min = 0, default = 0, models = ["inkling2"]}
+paged-kv-blocks.help = "number of 32-token physical KV blocks for --paged-kv (0 = auto from available KV pool VRAM)"
 kv-pool.help = "a model with a KV pool backs every slot's cells from it, each slot reaching the whole\n--max-context. on (default): the pool grows as conversations grow and shrinks as they\nend. N: the KV of N tokens is allocated at start and held, a floor: above it the\npool grows and shrinks as with on, back down to N and no lower (N: a count, 300000, 300k\nor 1M; k is x1000, M is x1000000). full: the floor is --max-running x --max-context, all\nallocated at start and never trimmed. A start whose floor does not fit is refused with\nthe largest N that does. --max-context still caps each conversation."
 mtp-max-t.flag = {value = "M", type = "int", min = 0, default = 0, models = ["qwen4exp"]}
 mtp-max-t.help = "cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)"

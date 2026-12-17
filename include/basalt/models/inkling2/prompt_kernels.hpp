@@ -31,6 +31,7 @@ struct AttnPromptArgs {
     bool nvfp4 = false;                ///< E2M1 codes with an E4M3 scale per 16 channels
     int window = 0;                    ///< > 0: keys at distance < window only
     float scale = 0.08838834764831845f;
+    const int32_t* block_table = nullptr; ///< paged KV (full visits): logical block -> physical block
 };
 
 /// out[i][h] = sum_j softmax_j(scale q.k_j + bias(p_i - p_j)) v_j over the keys at positions p_j <= p_i (and within the

@@ -68,10 +68,20 @@ Flow Request::read_prompt() {
     // the retention policy pins (conv_cache.hpp), so the next new chat reads only what comes after it.  Only
     // for a system prompt of --prompt-cache-root tokens or more: a small one is cheaper to read again than the
     // extra part costs.
+    const int64_t root_floor = (runtime_.paged_kv_enabled() && runtime_.o.prompt_cache_root > 0)
+                                   ? std::min<int64_t>(runtime_.o.prompt_cache_root, 32)
+                                   : runtime_.o.prompt_cache_root;
     root_at = runtime_.o.prompt_cache > 0 && (read_from == 0 || resumed_from0)
-                  ? root_boundary(ids, turn_at, runtime_.o.turn_token, runtime_.o.reply_role_token, runtime_.o.prompt_cache_root,
+                  ? root_boundary(ids, turn_at, runtime_.o.turn_token, runtime_.o.reply_role_token, root_floor,
                                   runtime_.o.system_role_token)
                   : -1;
+    if (runtime_.paged_kv_enabled()) {
+        if (root_at >= 32) root_at = (root_at / 32) * 32;
+        if (turn_at >= 32) {
+            const int64_t aligned_turn = (turn_at / 32) * 32;
+            if (aligned_turn > resume) turn_at = aligned_turn;
+        }
+    }
     // A prompt with pictures also stops right after the last picture's rows before the new turn: another question
     // about the same pictures (a new chat, or the turn asked again) then finds them read, in a checkpoint that
     // ends where the question begins.
@@ -94,11 +104,16 @@ Flow Request::read_prompt() {
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
-    for (const int64_t to : {root_at, media_prefix_at, media_at, turn_at, n - 1}) {
+    const int64_t paged_tail = (runtime_.paged_kv_enabled() && runtime_.req_imgs.empty() && (n - 1) >= 32)
+                                   ? ((n - 1) / 32) * 32
+                                   : -1;
+    for (const int64_t to : {root_at, media_prefix_at, media_at, turn_at, paged_tail, n - 1}) {
         if (to <= at) continue;
         const Flow flow = read_to(to);
         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
         if (flow != Flow::proceed) return flow;
+        if (runtime_.paged_kv_enabled() && runtime_.req_imgs.empty() && to == paged_tail && to >= 32)
+            runtime_.paged_prefix_commit(ids32.data(), to);
     }
     if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();

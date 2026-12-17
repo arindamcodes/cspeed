@@ -146,6 +146,25 @@ __device__ __forceinline__ uint32_t nvfp4_sc2(uint2 s8, int i) {
 }
 // Vectorized E2M1x8 -> fp16x8 decode with broadcast fp16x2 group scale (exact: every E2M1 * E4M3 product fits fp16).
 __device__ __forceinline__ uint4 decode8_nvfp4_h2(uint32_t codes, unsigned sc_h2) {
+#if defined(BASALT_PTX_E2M1)
+    uint32_t r0, r1, r2, r3;
+    asm("{\n"
+        "  .reg .b8 b0, b1, b2, b3;\n"
+        "  .reg .b32 t0, t1, t2, t3;\n"
+        "  mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "  cvt.rn.f16x2.e2m1x2 t0, b0;\n"
+        "  cvt.rn.f16x2.e2m1x2 t1, b1;\n"
+        "  cvt.rn.f16x2.e2m1x2 t2, b2;\n"
+        "  cvt.rn.f16x2.e2m1x2 t3, b3;\n"
+        "  mul.rn.f16x2 %0, t0, %5;\n"
+        "  mul.rn.f16x2 %1, t1, %5;\n"
+        "  mul.rn.f16x2 %2, t2, %5;\n"
+        "  mul.rn.f16x2 %3, t3, %5;\n"
+        "}\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(codes), "r"(sc_h2));
+    return make_uint4(r0, r1, r2, r3);
+#else
     const __half2 k16384 = __half2half2(__ushort_as_half(0x7400u));
     const __half2 sc = *reinterpret_cast<const __half2*>(&sc_h2);
     uint32_t r[4];
@@ -158,6 +177,7 @@ __device__ __forceinline__ uint4 decode8_nvfp4_h2(uint32_t codes, unsigned sc_h2
         r[e] = *reinterpret_cast<const uint32_t*>(&v);
     }
     return make_uint4(r[0], r[1], r[2], r[3]);
+#endif
 }
 __device__ __forceinline__ void nvfp4_sc2_h2(uint32_t sc2, unsigned& s0_h2, unsigned& s1_h2) {
     const __half2_raw sh = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (sc2 & 0xFFFFu), __NV_E4M3);

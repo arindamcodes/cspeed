@@ -181,6 +181,18 @@ Flow Request::restore() {
     slot_tokens = from.tokens;
     slot_ck = from.at;
     slot_chain = from.chain;
+    paged_tokens = 0;
+    if (runtime_.paged_kv_enabled() && runtime_.req_imgs.empty() && want_cvec == runtime_.cvec_cached) {
+        const int64_t max_prefix = n > 1 ? n - 1 : 0;
+        if (max_prefix >= 32) {
+            const int64_t m = runtime_.paged_prefix_match(ids32.data(), max_prefix);
+            if (m > std::max(resume, slot_tokens)) {
+                paged_tokens = m;
+                slot_source = -1;
+                slot_tokens = 0;
+            }
+        }
+    }
     parked = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
 
     in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match or the disk's
@@ -189,9 +201,10 @@ Flow Request::restore() {
     // RAM guard's wait below (the read takes RAM)
     on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
                        : basalt::core::ConversationStore::Match{};
-    from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
+    const int64_t best_live = std::max({resume, slot_tokens, paged_tokens});
+    from_disk = on_disk.tokens > std::max(best_live, parked.tokens);
     incoming_lent = false;
-    if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
+    if (!from_disk && parked.tokens > best_live) {
         incoming_lent = runtime_.conversations->shares_start_only(parked);
         runtime_.conversations->note_hit(parked.index);
         incoming.emplace(runtime_.conversations->take(parked.index));
@@ -329,7 +342,7 @@ Flow Request::restore() {
             }
         }
     }
-    if (incoming) slot_source = -1;
+    if (incoming) { slot_source = -1; paged_tokens = 0; }
     // a read that gave way in this slot, the same request again: on with it as if it had not stopped
     if (own_partial && from_live && !incoming && slot_source < 0) {
         resumed_partial = true;
@@ -346,12 +359,33 @@ Flow Request::restore() {
     const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->cvec == runtime_.cvec_cached &&
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
     // slot_ck stays valid: the ckd_finish at the read's start drained every save, none starts before here, a failed one leaves every chain
-    if (!skip_untiered && (!from_live || incoming || slot_source >= 0) &&
-        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
+    if (!skip_untiered && (!from_live || incoming || slot_source >= 0 || paged_tokens > 0) &&
+        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 || paged_tokens > 0 ? 0 : resume)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
-    if (slot_source >= 0) {
+    if (paged_tokens > 0) {
+        const auto t0 = Clock::now();
+        if (!runtime_.paged_prefix_restore(ids32.data(), paged_tokens, runtime_.err)) {
+            basalt::log::warn("basalt paged-kv", "radix prefix restore of %lld tokens failed (%s); reading from start",
+                              (long long) paged_tokens, runtime_.err.c_str());
+            runtime_.err.clear();
+            runtime_.live.clear();
+            runtime_.live_imgs.clear();
+            runtime_.checks.clear();
+            resume = 0;
+            from_live = false;
+        } else {
+            runtime_.checks.clear();
+            runtime_.live.assign(ids32.begin(), ids32.begin() + paged_tokens);
+            runtime_.live_imgs.clear();
+            resume = paged_tokens;
+            from_live = true;
+            basalt::log::info("basalt paged-kv", "radix prefix hit: %lld/%lld tokens restored zero-copy in %.2f ms",
+                              (long long) paged_tokens, (long long) n,
+                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        }
+    } else if (slot_source >= 0) {
         const auto t0 = Clock::now();
         if (!runtime_.copy_from_slot(slot_source, slot_ck, runtime_.err)) {
             // the main session may be half written: read this prompt from the start

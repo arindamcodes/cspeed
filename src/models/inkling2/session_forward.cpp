@@ -69,8 +69,9 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
     mn.st.s[mn.st.n++] = hid;
     mn.queries = w.attn_query;
     mn.eps = g_.rms_eps;
-    mn.kv_pos = view_ ? nullptr : x.pos_d_;   // the attention's older cells into L2 while this mix and the projections run
-    mn.kv_k = view_ ? nullptr : c.k;          // (one conversation's window only)
+    mn.kv_pos = view_ ? nullptr : x.pos_d_;
+    mn.kv_k = view_ ? nullptr : c.k;
+    mn.kv_block_table = view_ ? nullptr : c.block_table;
     mn.kv_v = c.v;
     mn.kv_cap = c.cap;
     mn.kv_window = c.ring ? g_.window : 0;
@@ -187,6 +188,7 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
     ap.q = x.q_;
     ap.r = x.r_;
     ap.sink = x.sink_;
+    ap.block_table = c.block_table;
     // the attention, gated by its row's gate projection and rounded for the output projection
     AttnArgs aa;
     aa.q = x.q_;
@@ -205,6 +207,8 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
     aa.gate = ap.yq + kOffGate;
     aa.gate_ld = ap.ldq;
     aa.q8 = x.xo_;
+    aa.block_table = c.block_table;
+    aa.shared_prefix_keys = (view_ && full) ? shared_prefix_keys_ : 0;
     const Segments seg = segments(v.slot, card);   // a batch window's: each conversation's caches of this visit
     ap.seg = aa.seg = seg;
     // The previous graph bucket bounds the first consecutive row from below.
@@ -370,7 +374,7 @@ Segments Session::segments(int slot, int card) const {
     for (int i = 0; i < view_->n; ++i) {
         s.max_seg_rows = std::max(s.max_seg_rows, view_->w.segs[(size_t) i].rows);
         const VisitCache& c = static_cast<const Session*>(view_->ss[i])->vc_[(size_t) slot];
-        s.c[i] = {c.k, c.v, c.k_ring, c.v_ring, c.a_ring, c.m_ring};
+        s.c[i] = {c.k, c.v, c.k_ring, c.v_ring, c.a_ring, c.m_ring, c.block_table};
     }
     return s;
 }

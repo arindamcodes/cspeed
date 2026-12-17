@@ -210,11 +210,23 @@ __device__ __forceinline__ void store_kv_nvfp4(void* row, const float (&val)[4],
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
     const uint32_t sc_byte = basalt::kernels::kv4_group_scale(amax);
     const float s = basalt::kernels::kv4_e4m3_value(sc_byte);
+#if defined(BASALT_PTX_E2M1)
+    uint16_t packed;
+    asm("{\n"
+        "  .reg .b8 b0, b1;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
+        "  mov.b16 %0, {b0, b1};\n"
+        "}\n"
+        : "=h"(packed)
+        : "f"(v[0] / s), "f"(v[1] / s), "f"(v[2] / s), "f"(v[3] / s));
+#else
     const uint32_t c0 = basalt::kernels::kv4_group_code(v[0], s);
     const uint32_t c1 = basalt::kernels::kv4_group_code(v[1], s);
     const uint32_t c2 = basalt::kernels::kv4_group_code(v[2], s);
     const uint32_t c3 = basalt::kernels::kv4_group_code(v[3], s);
     const uint16_t packed = (uint16_t) ((c0 | (c1 << 4)) | ((c2 | (c3 << 4)) << 8));
+#endif
     reinterpret_cast<uint16_t*>(row)[lane] = packed;
     if ((lane & 3) == 0) static_cast<uint8_t*>(row)[kHeadDim / 2 + (lane >> 2)] = (uint8_t) sc_byte;
     if (lane == 0) {

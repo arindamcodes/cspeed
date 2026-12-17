@@ -145,6 +145,9 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         if (!basalt::core::parse_kv_floor(value, o.kv_floor, why)) { basalt::log::error("basalt", "--kv-pool: %s", why.c_str()); return 2; }
         break;
     }
+    case Flag::paged_kv: o.paged_kv = true; break;
+    case Flag::paged_kv_eviction: o.paged_kv_eviction = text; break;
+    case Flag::paged_kv_blocks: o.paged_kv_blocks = v.number; break;
     case Flag::gap_warnings: {
         diag.gap_warnings = true;
         const bool eq = word.size() > 14 && word[14] == '=';   // the value after the =

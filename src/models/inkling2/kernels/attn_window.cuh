@@ -77,7 +77,9 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
     uint2 ks4 = make_uint2(0, 0), vs4 = make_uint2(0, 0);
     const bool old_kv = valid && key < p0;
     if (old_kv) {
-        const size_t cell = (size_t) wrap_cap(key, a.cap, cap_pow2) * kKvHeads * kRowBytes;
+        const int64_t rkey = a.block_table ? (((int64_t) a.block_table[key >> kKvBlockShift] << kKvBlockShift) | (key & kKvBlockMask))
+                                           : (int64_t) wrap_cap(key, a.cap, cap_pow2);
+        const size_t cell = (size_t) rkey * kKvHeads * kRowBytes;
         const uint4* kp = reinterpret_cast<const uint4*>(kbase + cell);
         const uint4* vp = reinterpret_cast<const uint4*>(vbase + cell);
 #pragma unroll
@@ -147,7 +149,9 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
                     if (rr == r) {   // the block's own row: into the cache and the ring
                         void* cache = w ? pa.v_cache : pa.k_cache;
                         const size_t row_bytes = (size_t) kRowBytes;
-                        void* cache_row = static_cast<uint8_t*>(cache) + ((size_t) (p % pa.cap) * kKvHeads + g) * row_bytes;
+                        const int64_t wcell = pa.block_table ? (((int64_t) pa.block_table[p >> kKvBlockShift] << kKvBlockShift) | (p & kKvBlockMask))
+                                                             : (int64_t) (p % pa.cap);
+                        void* cache_row = static_cast<uint8_t*>(cache) + ((size_t) wcell * kKvHeads + g) * row_bytes;
                         if constexpr (NVFP4) {
                             prep::store_kv_nvfp4(cache_row, val[k], f[k], w == 0, lane);
                         } else {

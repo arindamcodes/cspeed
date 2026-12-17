@@ -20,6 +20,9 @@ constexpr int kWidth = 2304;        ///< the hidden width the kernels are built 
 constexpr int kHeads = 24;          ///< query heads
 constexpr int kKvHeads = 8;         ///< key/value heads
 constexpr int kHeadDim = 128;
+constexpr int kKvBlockSize = 32;    ///< tokens per paged KV physical block (matches kTile and prompt kKeys)
+constexpr int kKvBlockShift = 5;
+constexpr int kKvBlockMask = kKvBlockSize - 1;
 constexpr int kKvInt8RowBytes = (kHeadDim + 4 + 15) & ~15;   ///< INT8 values and two fp16 scales, zero-padded to 16 bytes
 constexpr int kKvNvfp4RowBytes = (kHeadDim / 2 + kHeadDim / 16 + 15) & ~15;   ///< E2M1 codes and eight E4M3 scales, zero-padded to 16 bytes
 #ifdef __CUDACC__
@@ -76,6 +79,7 @@ struct SegCaches {
     float* v_ring = nullptr;
     float* a_ring = nullptr;
     float* m_ring = nullptr;
+    const int32_t* block_table = nullptr; ///< paged KV: logical block -> physical block (null = contiguous)
 };
 /// A decode window of several conversations (docs/architecture/batching.md): segment i's rows (at.row0[i]..) take c[i]'s caches,
 /// and a row's convolutions read only the rows of its own segment before it. at.n = 0 (the default): one conversation, the
@@ -122,6 +126,7 @@ struct AttnPrep {
     float* r = nullptr;                ///< out: the relative states [rows][kHeads][kRel]
     float* sink = nullptr;             ///< out: [rows][kHeads]
     Segments seg;                      ///< a batch window's (decode_prepare only): each segment's caches and rings
+    const int32_t* block_table = nullptr; ///< paged KV (full visits): logical block -> physical block
 };
 /// Convolves the window's keys and values (positions before the window read from the rings, below position 0 zero),
 /// clips the keys, norms the values, writes both to the cache, and prepares q, r and the sinks. Then the rings take the
@@ -148,7 +153,13 @@ struct AttnArgs {
     void* q8 = nullptr;                ///< set: the (gated) output also as q8_1 blocks, [rows][kHeads * kHeadDim / 32]
     Segments seg;                      ///< a batch window's: each segment's caches
     int64_t min_full_keys = 0;          ///< proven lower bound for all rows, or zero; skips the shallow split launch
+    const int32_t* block_table = nullptr; ///< paged KV (full visits): logical block -> physical block
+    int32_t shared_prefix_keys = 0;    ///< cascade attention: common paged prefix keys across all batch segments (multiple of 64)
+    int32_t cascade_splits = 0;        ///< internal: total splits written by cascade prefix+tail for attn_combine_kernel
 };
+
+/// Copy one physical KV block (kKvBlockSize x kKvHeads x row_bytes) from src_block to dst_block in both K and V slabs (CoW).
+void copy_kv_block_pair(void* k_pool, void* v_pool, int32_t src_block, int32_t dst_block, int row_bytes, void* stream);
 /// The kernels' shared-memory opt-ins are per device (a layer split runs them on two cards): the current device's index
 /// into their flags, below kOptInDevices.
 constexpr int kOptInDevices = 64;
@@ -296,7 +307,8 @@ struct MixNorm {
     const void* kv_v = nullptr;
     int64_t kv_cap = 0;
     int kv_window = 0;
-    int kv_cell = 0;                   ///< bytes of a cell (every key/value head)
+    int kv_cell = 0;
+    const int32_t* kv_block_table = nullptr;   ///< paged KV: block-table-aware L2 prefetch                   ///< bytes of a cell (every key/value head)
     /// set with kv_pos: the convolution rings' entries of the three positions before the window (the attention's key and
     /// value rings, [kConvRing][1024], and the attention output's, [kConvRing][kWidth]) into L2 the same way, whatever
     /// the context

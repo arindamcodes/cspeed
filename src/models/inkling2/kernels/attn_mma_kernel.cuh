@@ -58,6 +58,7 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
     if (m0 >= M) return;
     const void* k_ptr = segmented ? a.seg.c[seg].k : a.k_cache;
     const void* v_ptr = segmented ? a.seg.c[seg].v : a.v_cache;
+    const int32_t* bt = segmented ? a.seg.c[seg].block_table : a.block_table;
 
     if (tid < BM) {
         const int m = m0 + tid;
@@ -126,8 +127,13 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
                 const int cell = idx / (HD / kElems), d0 = (idx - cell * (HD / kElems)) * kElems;
                 const int key = c0 + cell;
                 if (key >= lo_min && key <= p_max) {
-                    uint32_t rkey = base_cell + (uint32_t) cell;
-                    if (a.window > 0 && rkey >= cap32) rkey -= cap32;
+                    uint32_t rkey;
+                    if (bt) {
+                        rkey = ((uint32_t) bt[key >> kKvBlockShift] << kKvBlockShift) | ((uint32_t) key & kKvBlockMask);
+                    } else {
+                        rkey = base_cell + (uint32_t) cell;
+                        if (a.window > 0 && rkey >= cap32) rkey -= cap32;
+                    }
                     const size_t row_off = (size_t) rkey * kKvHeads * kRowBytes;
                     if constexpr (NVFP4) {
                         const int q = idx & 3;
@@ -303,8 +309,13 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
                 const int cell = idx / (HD / kElems), d0 = (idx - cell * (HD / kElems)) * kElems;
                 const int key = c0 + cell;
                 if (key >= lo_min && key <= p_max) {
-                    uint32_t rkey = base_cell + (uint32_t) cell;
-                    if (a.window > 0 && rkey >= cap32) rkey -= cap32;
+                    uint32_t rkey;
+                    if (bt) {
+                        rkey = ((uint32_t) bt[key >> kKvBlockShift] << kKvBlockShift) | ((uint32_t) key & kKvBlockMask);
+                    } else {
+                        rkey = base_cell + (uint32_t) cell;
+                        if (a.window > 0 && rkey >= cap32) rkey -= cap32;
+                    }
                     const size_t off = (size_t) rkey * kKvHeads * kRowBytes + (size_t) d0 * (FP8 ? 1 : 2);
                     pbuf[j] = __ldcg(reinterpret_cast<const uint4*>(base + off));
                     pmask |= 1u << j;

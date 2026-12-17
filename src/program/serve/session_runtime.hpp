@@ -130,6 +130,18 @@ public:
     bool slot_copy_possible(int b, int64_t positions) override {
         return !bs[(size_t) b].swapped && session().can_copy_cells_from(*sessions_[(size_t) b], positions);
     }
+    bool paged_kv_enabled() const override { return !sessions_.empty() && sessions_[0]->paged_kv_enabled(); }
+    int64_t paged_prefix_match(const int32_t* tokens, int64_t n_tokens) override {
+        return session().paged_prefix_match(tokens, n_tokens);
+    }
+    bool paged_prefix_restore(const int32_t* tokens, int64_t prefix_tokens, std::string& e) override {
+        const basalt::model::Result r = session().paged_prefix_restore(tokens, prefix_tokens);
+        if (!r.ok()) { e = r.message; return false; }
+        return true;
+    }
+    void paged_prefix_commit(const int32_t* tokens, int64_t n_tokens) override {
+        session().paged_prefix_commit(tokens, n_tokens);
+    }
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
     bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt);

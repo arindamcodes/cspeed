@@ -25,6 +25,7 @@ struct VisitCache {
     float* v_ring = nullptr;
     float* a_ring = nullptr;             ///< the attention output's, before its convolution [kConvRing][n_embd]
     float* m_ring = nullptr;             ///< the experts' sum's [kConvRing][n_embd]
+    const int32_t* block_table = nullptr; ///< paged KV (full visits): device block table
 };
 
 }  // namespace basalt::models::inkling2

@@ -444,6 +444,9 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.route = o.route;
     lreq.kv_resident = o.kv_resident;
     lreq.kv_floor = o.kv_floor;
+    lreq.paged_kv = o.paged_kv;
+    lreq.paged_kv_eviction = o.paged_kv_eviction;
+    lreq.paged_kv_blocks = o.paged_kv_blocks;
     lreq.diag_rows = o.diag_rows;
     return true;
 }

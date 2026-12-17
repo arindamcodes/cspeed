@@ -40,6 +40,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
     const SegCaches& sc = a.seg.c[bk::seg_of(at, r)];   // a batch window's row: its conversation's caches
     const uint8_t* kbase = static_cast<const uint8_t*>(at.n > 0 ? sc.k : a.k_cache) + (size_t) g * kRowBytes;
     const uint8_t* vbase = static_cast<const uint8_t*>(at.n > 0 ? sc.v : a.v_cache) + (size_t) g * kRowBytes;
+    const int32_t* bt = at.n > 0 ? sc.block_table : a.block_table;
     const bool cap_pow2 = a.cap > 0 && (a.cap & (a.cap - 1)) == 0;
     uint32_t* vrow = sm.v[w][lane];
     constexpr int kVRegs = (NVFP4 || FP8 || INT8) ? kLoads : 1;
@@ -50,7 +51,8 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
         ks[0] = ks[1] = vs[0] = vs[1] = 1.f;
         ks4 = make_uint2(0, 0);
         vs4 = make_uint2(0, 0);
-        const size_t cell = valid ? (size_t) wrap_cap(key, a.cap, cap_pow2) * kKvHeads * kRowBytes : 0;
+        const int64_t pkey = !valid ? 0 : bt ? (((int64_t) bt[key >> kKvBlockShift] << kKvBlockShift) | (key & kKvBlockMask)) : wrap_cap(key, a.cap, cap_pow2);
+        const size_t cell = valid ? (size_t) pkey * kKvHeads * kRowBytes : 0;
         const uint4* kp = reinterpret_cast<const uint4*>(kbase + cell);
         const uint4* vp = reinterpret_cast<const uint4*>(vbase + cell);
         if (valid) {

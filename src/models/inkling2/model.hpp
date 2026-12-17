@@ -4,6 +4,7 @@
 // holds the later layers' weights, experts and caches instead (cards(), card_of()).
 #pragma once
 
+#include "basalt/core/paged_kv_manager.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/device.hpp"
@@ -79,6 +80,15 @@ public:
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
+    bool paged_kv() const { return paged_kv_; }
+    core::PagedKVCacheManager* paged_mgr() const { return paged_mgr_.get(); }
+    void* paged_k(int full_idx) const { return paged_k_[(size_t) full_idx]; }
+    void* paged_v(int full_idx) const { return paged_v_[(size_t) full_idx]; }
+    int paged_full_visits() const { return (int) paged_k_.size(); }
+    int full_visit_index(int slot) const { return slot >= 0 && slot < (int) full_visit_idx_.size() ? full_visit_idx_[(size_t) slot] : -1; }
+    int32_t paged_num_blocks() const { return paged_num_blocks_; }
+    int paged_row_bytes() const { return paged_row_bytes_; }
+    int32_t next_seq_id() { return next_seq_id_++; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
     const uint8_t* head() const { return head_; }              ///< Q8_0 [n_vocab][n_embd]
     const uint16_t* embedding() const { return embd_dev_; }    ///< BF16 [n_vocab][n_embd], mapped host memory or VRAM fallback
@@ -428,6 +438,14 @@ private:
     void fill_prefill_arena();
     bool arena_filled_ = false;      ///< the fill already ran (idempotent)
     double lend_ms_ = 0;
+    // Modular MAX-style PagedKVCacheManager state (--paged-kv)
+    bool paged_kv_ = false;
+    std::unique_ptr<core::PagedKVCacheManager> paged_mgr_;
+    std::vector<void*> paged_k_, paged_v_;
+    std::vector<int> full_visit_idx_;
+    int32_t paged_num_blocks_ = 0;
+    int paged_row_bytes_ = 0;
+    int32_t next_seq_id_ = 0;
 };
 
 /// A session over `model`; null with `err` set.

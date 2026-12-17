@@ -239,6 +239,20 @@ __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
     const int lo = a.kv_window > 0 ? max(0, p0 - a.kv_window + 1) : 0;
     const int n = p0 - lo;
     if (n <= 0 || n > kKvAheadCells) return;
+    if (a.kv_block_table != nullptr) {
+        const int n_blks = (p0 + kKvBlockSize - 1) >> kKvBlockShift;
+        const unsigned blk_bytes = (unsigned) kKvBlockSize * (unsigned) a.kv_cell;
+        for (int j = threadIdx.x; j < 2 * n_blks; j += blockDim.x) {
+            const char* base = (const char*) (j < n_blks ? a.kv_k : a.kv_v);
+            const int b = j < n_blks ? j : j - n_blks;
+            const int32_t pb = a.kv_block_table[b];
+            if (pb >= 0) {
+                const uint64_t off = (uint64_t) pb * blk_bytes;
+                asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(base + off), "r"(blk_bytes) : "memory");
+            }
+        }
+        return;
+    }
     const int64_t c0 = lo % a.kv_cap, run1 = min((int64_t) n, a.kv_cap - c0), run2 = n - run1;
     const uint64_t b1 = (uint64_t) run1 * a.kv_cell, b2 = (uint64_t) run2 * a.kv_cell;
     constexpr uint64_t kPiece = 32768;
@@ -740,8 +754,10 @@ __global__ void __launch_bounds__(128) prepare_kernel(AttnPrep a) {
         void* cache = w ? (b ? sc.v : a.v_cache) : (b ? sc.k : a.k_cache);
         float val[4], raw[4], f, scale[2] = {};
         prep::kv_row(a, r, p, g, w, lane, wt, val, raw, f, ring, b ? at.row0[k] : 0, scale);
+        const int32_t* bt = b ? sc.block_table : a.block_table;
+        const int64_t cell = bt ? (((int64_t) bt[p >> kKvBlockShift] << kKvBlockShift) | (p & kKvBlockMask)) : (p % a.cap);
         const size_t row_bytes = (size_t) kv_cache_row_bytes(a.fp8, a.int8, a.nvfp4);
-        void* row = static_cast<uint8_t*>(cache) + ((size_t) (p % a.cap) * kKvHeads + g) * row_bytes;
+        void* row = static_cast<uint8_t*>(cache) + ((size_t) cell * kKvHeads + g) * row_bytes;
         if (a.nvfp4) {
             prep::store_kv_nvfp4(row, val, f, w == 0, lane);
         } else {

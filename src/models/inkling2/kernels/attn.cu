@@ -39,6 +39,7 @@
 
 #include "attn_common.cuh"
 #include "attn_split.cuh"
+#include "attn_cascade.cuh"
 #include "attn_mma_kernel.cuh"
 #include "attn_mma_split.cuh"
 #include "attn_window.cuh"
@@ -91,9 +92,46 @@ static bool launch_attention_decode(const AttnArgs& a, int rows, int64_t max_key
 
     }
     const bool seg_mode = a.seg.at.n > 0 || a.seg.at_d != nullptr;
+    const bool use_cascade = seg_mode && a.window == 0 && a.shared_prefix_keys >= 256 &&
+                             (a.shared_prefix_keys & 63) == 0 && a.seg.c[0].block_table != nullptr && z >= 2;
     const bool use_mma = !a.int8;
     const int mma_z = a.window > 0 ? kWindowMmaSplits : z;
-    if (use_mma) {
+    AttnArgs combine_a = a;
+    if (use_cascade) {
+        int nseg = 1, max_seg_rows = rows;
+        if (a.seg.at.n > 0) {
+            nseg = a.seg.at.n;
+            max_seg_rows = 1;
+            for (int k = 0; k < nseg; ++k) max_seg_rows = std::max(max_seg_rows, a.seg.at.row0[k + 1] - a.seg.at.row0[k]);
+        } else if (a.seg.at_d != nullptr) {
+            nseg = a.seg.n_segs > 0 ? a.seg.n_segs : std::min(rows, (int) bk::kWindowSegsMax);
+            max_seg_rows = a.seg.max_seg_rows > 0
+                               ? a.seg.max_seg_rows
+                               : (a.seg.n_segs > 0 ? std::min(kDecodeRows, std::max(1, rows - (a.seg.n_segs - 1)))
+                                                   : std::min(rows, kDecodeRows));
+        }
+        static int cascade_sms[kOptInDevices] = {};
+        if (!cascade_sms[dev]) cudaDeviceGetAttribute(&cascade_sms[dev], cudaDevAttrMultiProcessorCount, dev);
+        const int prefix_chunks = a.shared_prefix_keys >> 6;
+        const int64_t max_tail = std::max<int64_t>(1, max_keys - a.shared_prefix_keys);
+        const int tail_chunks = (int) ((max_tail + 63) / 64);
+        const int tail_splits = tail_chunks <= 4 ? 1 : std::min(tail_chunks, std::max(1, std::min(8, z / 4)));
+        const int total_m = rows * kGroup;
+        const int n_m_tiles = total_m > 32 ? (total_m + 63) / 64 : 1;
+        // Size prefix_splits to saturate SMs (3 waves) without blowing part_acc DRAM traffic in attn_combine_kernel
+        const int target_ctas = cascade_sms[dev] * 3;
+        const int opt_splits = std::max(4, (target_ctas + n_m_tiles * kKvHeads - 1) / (n_m_tiles * kKvHeads));
+        const int prefix_splits = std::max(1, std::min(prefix_chunks, std::min(z - tail_splits, opt_splits)));
+        combine_a.cascade_splits = prefix_splits + tail_splits;
+        if (a.nvfp4)
+            launch_cascade_typed<CascadeKv::Nvfp4>(a, rows, nseg, max_seg_rows, prefix_splits, tail_splits, z, part_ml, part_acc, s);
+        else if (a.fp8)
+            launch_cascade_typed<CascadeKv::Fp8>(a, rows, nseg, max_seg_rows, prefix_splits, tail_splits, z, part_ml, part_acc, s);
+        else if (a.int8)
+            launch_cascade_typed<CascadeKv::Int8>(a, rows, nseg, max_seg_rows, prefix_splits, tail_splits, z, part_ml, part_acc, s);
+        else
+            launch_cascade_typed<CascadeKv::Fp16>(a, rows, nseg, max_seg_rows, prefix_splits, tail_splits, z, part_ml, part_acc, s);
+    } else if (use_mma) {
         int nseg = 1, max_seg_rows = rows;
         if (a.seg.at.n > 0) {
             nseg = a.seg.at.n;
@@ -192,7 +230,7 @@ static bool launch_attention_decode(const AttnArgs& a, int rows, int64_t max_key
         else bk::launch_pdl(attn_split_kernel<false, false>, grid, dim3(kWarps * 32), sizeof(Smem), s, a, z, part_ml, part_acc);
     }
     check("attention_decode");
-    bk::launch_pdl(attn_combine_kernel, dim3((unsigned) rows, kHeads * (kHeadDim / 32)), dim3(32), 0, s, a, z, use_mma ? mma_z : 0, (const float*) part_ml, (const float*) part_acc, out);
+    bk::launch_pdl(attn_combine_kernel, dim3((unsigned) rows, kHeads * (kHeadDim / 32)), dim3(32), 0, s, combine_a, z, use_mma ? mma_z : 0, (const float*) part_ml, (const float*) part_acc, out);
     check("attention_decode/combine");
     return true;
 }

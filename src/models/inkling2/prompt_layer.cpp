@@ -85,6 +85,7 @@ bool Prompt::layer(const Step& s, int rows, int64_t pos0) {
     ap.q = b().q;
     ap.r = b().r;
     ap.sink = b().sink;
+    ap.block_table = c.ring ? nullptr : c.block_table;
     attn_prepare(ap, rows, strm());
     AttnPromptArgs aa;
     aa.q = b().q;
@@ -103,6 +104,7 @@ bool Prompt::layer(const Step& s, int rows, int64_t pos0) {
     aa.nvfp4 = nvfp4;
     aa.window = c.ring ? g_.window : 0;
     aa.scale = 1.0f / std::sqrt((float) kHeadDim);
+    aa.block_table = c.ring ? nullptr : c.block_table;
     attention_prompt(aa, rows, b().attn, strm());
     if (c.ring) stage_to_ring(b().k_stage, b().v_stage, chunk_, c.k, c.v, c.cap, pos0, rows,
                               (int) std::min<int64_t>(c.cap, chunk_), kv_cache_row_bytes(fp8, int8, nvfp4), strm());

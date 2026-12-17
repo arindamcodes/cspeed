@@ -18,7 +18,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         return {model::Status::Error, "inkling2: a read beside the windows is one prompt-path piece of the grid"};
     if (heat_tally_) settle_window(r.pos);
     if (!restart_positions(r.pos + std::max(r.n_tokens, r.total_tokens), r.pos)) return wedged();
-    if (std::string e; !ensure_positions(r.pos + r.n_tokens, e)) return grow_failed(e);
+    if (std::string e; !ensure_positions(r.pos + r.n_tokens, e, r.pos)) return grow_failed(e);
     // a request's start: the copies follow the lookups so far (a staged read takes the loan's memory back first)
     if (heat_tally_ && !staged) rebalance_copies(r.pos + r.n_tokens, true);
     if (m_.wedged()) return wedged();
@@ -125,7 +125,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "inkling2: the picture runs past the context"};
     const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
     if (heat_tally_) settle_window(pos);
-    if (std::string e; !ensure_positions(pos + n_rows, e)) return grow_failed(e);
+    if (std::string e; !ensure_positions(pos + n_rows, e, pos)) return grow_failed(e);
     hist_.resize((size_t) pos);
     stale_ = true;
     if (sh_->prompt && n_rows > kChunkRead) {
