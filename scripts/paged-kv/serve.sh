@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Launch the OpenAI-compatible inference server with Paged-KV + Blackwell PTX + Cascade Tensor-Core attention.
+#
+# All settings are configurable via environment variables:
+#   PORT                (default: 8000)         HTTP port to listen on
+#   HOST                (default: 127.0.0.1)    Bind address (use 0.0.0.0 for LAN/container access)
+#   MODEL_PATH          (default: <repo>/models/Inkling-2-Mini-NVFP4-MX8.basalt)
+#   MODEL_ALIAS         (default: cogitx-slm-moe) OpenAI model ID exposed at /v1/models
+#   KV_FORMAT           (default: fp8)          KV cache precision: fp8 | nvfp4 | int8 | fp16
+#   MAX_CONTEXT         (default: 32768)        Max context length per sequence
+#   MAX_RUNNING         (default: 16)           Max concurrent active sequences
+#   MAX_QUEUE           (default: 64)           Max queued HTTP requests
+#   PAGED_KV            (default: true)         Enable Modular MAX-style PagedKVCacheManager + Cascade
+#   PAGED_KV_EVICTION   (default: lru)          Radix Trie leaf eviction policy: lru | lfu
+#   PAGED_KV_BLOCKS     (default: 0)            Fixed 32-token block count (0 = auto from VRAM pool)
+#   REASONING_EFFORT    (default: none)         Default reasoning_effort: none|minimal|low|medium|high|max
+#   GPU_INDEX           (default: 0)            CUDA GPU index
+#   VRAM_RESERVE_MIB    (default: 2048)         VRAM headroom reserved for OS/graphics
+#   RAM_RESERVE_MIB     (default: 2048)         System RAM headroom reserved
+#   API_KEY             (optional)              Require Bearer token if non-empty
+#   BASALT_BIN          (default: <repo>/bin/basalt)
+#   PYTHON_BIN          (default: <repo>/.venv/bin/python, or auto-detected)
+#   CONFIG_OUT          (default: /tmp/basalt-paged-kv-${PORT}.json)
+#
+# Example:
+#   PORT=8000 KV_FORMAT=fp8 ./scripts/paged-kv/serve.sh
+#   PORT=8080 HOST=0.0.0.0 KV_FORMAT=nvfp4 MAX_RUNNING=32 ./scripts/paged-kv/serve.sh
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+PORT="${PORT:-8000}"
+HOST="${HOST:-127.0.0.1}"
+MODEL_ALIAS="${MODEL_ALIAS:-cogitx-slm-moe}"
+KV_FORMAT="${KV_FORMAT:-fp8}"
+MAX_CONTEXT="${MAX_CONTEXT:-32768}"
+MAX_RUNNING="${MAX_RUNNING:-16}"
+MAX_QUEUE="${MAX_QUEUE:-64}"
+PAGED_KV="${PAGED_KV:-true}"
+PAGED_KV_EVICTION="${PAGED_KV_EVICTION:-lru}"
+PAGED_KV_BLOCKS="${PAGED_KV_BLOCKS:-0}"
+REASONING_EFFORT="${REASONING_EFFORT:-none}"
+GPU_INDEX="${GPU_INDEX:-0}"
+VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-2048}"
+RAM_RESERVE_MIB="${RAM_RESERVE_MIB:-2048}"
+API_KEY="${API_KEY:-}"
+BASALT_BIN="${BASALT_BIN:-${REPO_ROOT}/bin/basalt}"
+CONFIG_OUT="${CONFIG_OUT:-/tmp/basalt-paged-kv-${PORT}.json}"
+
+if [[ -z "${MODEL_PATH:-}" ]]; then
+    if [[ -f "${REPO_ROOT}/models/Inkling-2-Mini-NVFP4-MX8.basalt" ]]; then
+        MODEL_PATH="${REPO_ROOT}/models/Inkling-2-Mini-NVFP4-MX8.basalt"
+    elif [[ -f "${HOME}/models/basalt/Inkling-2-Mini-NVFP4-MX8.basalt" ]]; then
+        MODEL_PATH="${HOME}/models/basalt/Inkling-2-Mini-NVFP4-MX8.basalt"
+    else
+        MODEL_PATH="${REPO_ROOT}/models/Inkling-2-Mini-NVFP4-MX8.basalt"
+    fi
+fi
+
+if [[ ! -x "${BASALT_BIN}" ]]; then
+    echo "ERROR: Basalt binary not found at ${BASALT_BIN}. Run ./scripts/paged-kv/build.sh first." >&2
+    exit 1
+fi
+
+if [[ ! -f "${MODEL_PATH}" ]]; then
+    echo "ERROR: Model file not found at ${MODEL_PATH}." >&2
+    echo "Run ./scripts/paged-kv/download_model.sh or set MODEL_PATH=/path/to/model.basalt" >&2
+    exit 1
+fi
+
+if [[ -z "${PYTHON_BIN:-}" ]]; then
+    if [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
+        PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
+    elif [[ -x "${HOME}/basalt/.venv/bin/python" ]]; then
+        PYTHON_BIN="${HOME}/basalt/.venv/bin/python"
+    else
+        PYTHON_BIN="$(command -v python3)"
+    fi
+fi
+
+export MODEL_PATH MODEL_ALIAS GPU_INDEX KV_FORMAT MAX_CONTEXT MAX_RUNNING REASONING_EFFORT
+export VRAM_RESERVE_MIB RAM_RESERVE_MIB PAGED_KV PAGED_KV_EVICTION PAGED_KV_BLOCKS HOST PORT MAX_QUEUE API_KEY
+# Re-run config writer with exported env vars
+python3 - "${CONFIG_OUT}" <<'PYEOF'
+import json, os, sys
+
+out_path = sys.argv[1]
+def as_bool(v: str) -> bool:
+    return v.strip().lower() in ("1", "true", "yes", "on")
+
+model_entry = {
+    "model": os.environ["MODEL_PATH"],
+    "alias": os.environ["MODEL_ALIAS"],
+    "gpu": int(os.environ["GPU_INDEX"]),
+    "kv": os.environ["KV_FORMAT"],
+    "max-context": int(os.environ["MAX_CONTEXT"]),
+    "max-running": int(os.environ["MAX_RUNNING"]),
+    "fit-max-tokens": True,
+    "reasoning-effort": os.environ["REASONING_EFFORT"],
+    "vram-reserve-mib": int(os.environ["VRAM_RESERVE_MIB"]),
+    "ram-reserve-mib": int(os.environ["RAM_RESERVE_MIB"]),
+    "paged-kv": as_bool(os.environ["PAGED_KV"]),
+    "paged-kv-eviction": os.environ["PAGED_KV_EVICTION"],
+}
+blocks = int(os.environ["PAGED_KV_BLOCKS"])
+if blocks > 0:
+    model_entry["paged-kv-blocks"] = blocks
+
+server_cfg = {
+    "host": os.environ["HOST"],
+    "port": int(os.environ["PORT"]),
+    "max-queue": int(os.environ["MAX_QUEUE"]),
+}
+if os.environ.get("API_KEY"):
+    server_cfg["api-key"] = os.environ["API_KEY"]
+
+cfg = {
+    "version": 2,
+    "models": [model_entry],
+    "server": server_cfg,
+}
+with open(out_path, "w") as f:
+    json.dump(cfg, f, indent=2)
+    f.write("\n")
+PYEOF
+
+echo "============================================================"
+echo " OpenAI-Compatible Paged-KV Inference Server"
+echo "  Endpoint:   http://${HOST}:${PORT}/v1"
+echo "  Health:     http://${HOST}:${PORT}/health"
+echo "  Model ID:   ${MODEL_ALIAS}"
+echo "  KV Format:  ${KV_FORMAT} | paged-kv=${PAGED_KV} (${PAGED_KV_EVICTION})"
+echo "  Limits:     max-context=${MAX_CONTEXT} | max-running=${MAX_RUNNING}"
+echo "  Config:     ${CONFIG_OUT}"
+echo "============================================================"
+
+exec "${BASALT_BIN}" serve --config "${CONFIG_OUT}" --python "${PYTHON_BIN}"

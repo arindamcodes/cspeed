@@ -1,3 +1,5 @@
+> **Paged-KV + Blackwell PTX + Cascade Tensor-Core Edition:** See [**README_PAGED_KV.md**](README_PAGED_KV.md) for one-command build, model download, env-configurable OpenAI API serving (`PORT=8000 ./scripts/paged-kv/serve.sh`), and multi-user benchmarks (**256.4 tok/s @ 16 concurrent users**).
+
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs

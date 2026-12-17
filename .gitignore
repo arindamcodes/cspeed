@@ -15,3 +15,6 @@ __pycache__/
 /.ccache/
 /data/profiles/qwen4exp-dq6k.prof
 .DS_Store
+
+# Model weight packs
+*.basalt
