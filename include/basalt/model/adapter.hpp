@@ -124,7 +124,8 @@ struct LoadRequest {
     int64_t kv_floor = 0;
     bool paged_kv = false;            ///< --paged-kv: MAX-style paged KV + Radix Trie prefix cache
     std::string paged_kv_eviction = "lru";
-    int64_t paged_kv_blocks = 0;             ///< --kv-pool: the KV held from start as a floor, in tokens (core::kKvFloorFull: all of it); 0: none, the pool is elastic
+    int64_t paged_kv_blocks = 0;
+    int64_t paged_kv_snapshot_mib = 0;             ///< --kv-pool: the KV held from start as a floor, in tokens (core::kKvFloorFull: all of it); 0: none, the pool is elastic
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
 };

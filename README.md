@@ -1,173 +1,165 @@
-> **Paged-KV + Blackwell PTX + Cascade Tensor-Core Edition:** See [**README_PAGED_KV.md**](README_PAGED_KV.md) for one-command build, model download, env-configurable OpenAI API serving (`PORT=8000 ./scripts/paged-kv/serve.sh`), and multi-user benchmarks (**256.4 tok/s @ 16 concurrent users**).
+# cspeed — High-Concurrency Blackwell Inference Engine (Paged-KV + PTX FP4 + Cascade Tensor-Core Attention)
 
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
+**cspeed** is an ultra-optimized Blackwell CUDA inference server for **Inkling-2-Mini (26B MoE, NVFP4-MX8)** (`cogitx-slm-moe`) built on top of Basalt v0.8.0 (MIT License), engineered for **high-concurrency multi-user & long-context agentic serving** over an **OpenAI-compatible API**.
 
-Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs
-on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
-(Arm64, sm_121), with what does not fit in VRAM
-(the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basaltllm.com](https://basaltllm.com).
+### Key Engineering Features
 
-<p align="center"><img src="docs/img/frontend.webp" alt="The Basalt web UI while a reply streams" width="720"></p>
+- **Modular MAX-Style `PagedKVCacheManager`** ([`paged_kv_manager.hpp`](include/basalt/core/paged_kv_manager.hpp), [`paged_kv_manager.cpp`](src/core/paged_kv_manager.cpp))
+  - 32-token physical KV blocks (`kKvBlockSize = 32`) eliminating per-slot internal fragmentation.
+  - Compact **Radix Trie prefix cache** with mid-edge splitting, zero-copy multi-user prefix sharing, and hybrid RAM `BoundarySnapshot` caching (40 sliding-window rings + short-conv rings + DSpark drafter KV & INT8 scales).
+  - **Linear-branch snapshot pruning + dynamic host-RAM cap (`--paged-kv-snapshot-mib`)**: automatically prunes superseded earlier-turn snapshots as a resident chat advances sequentially (`2K → 128K`) while protecting the shared system-prompt root and multi-user fork points — keeping 64 resident chat users in `~5.7 GiB` host RAM instead of accumulating per-turn copies.
+  - **Copy-on-Write (CoW)** block forking (`copy_kv_block_pair`) when concurrent requests diverge mid-block.
+  - Pluggable leaf-first cascading **LRU** and **LFU** eviction (`--paged-kv-eviction lru|lfu`) with strict active-sequence refcount pinning (`busy_blocks`).
+- **Native Blackwell `sm_120a` / `sm_121a` PTX FP4 Kernels** ([`attn_common.cuh`](src/models/inkling2/kernels/attn_common.cuh), [`attn_prompt.cu`](src/models/inkling2/kernels/attn_prompt.cu), [`prep.cuh`](src/models/inkling2/kernels/prep.cuh))
+  - Replaces software bit-shift NVFP4 unpacking with inline PTX `cvt.rn.f16x2.e2m1x2` + `mul.rn.f16x2` (single-cycle `F2FP.F16.E2M1.UNPACK_B` SASS) and branchless `cvt.rn.satfinite.e2m1x2.f32` KV quantization.
+- **Fused Shared-Prefix Cascade Tensor-Core Decode Attention** ([`attn_cascade.cuh`](src/models/inkling2/kernels/attn_cascade.cuh))
+  - FlashAttention-2 warp-split-M (`BM=64`, register-direct QK → online softmax → P-pack → PV, `34.8 KiB` smem) over the longest common physical block prefix across all concurrent batch segments, reading & dequantizing each shared KV block **once** across `FP16`, `FP8`, `INT8`, and `NVFP4`, then fusing per-slot tails through `attn_combine_kernel`.
+  - 100% CUDA-Graph safe (`shared_prefix_keys >> 6` keyed in `Session::batch_stage`).
+- **Fused Solo Paged Cluster & Block-Table L2 Prefetch** ([`attn_window.cuh`](src/models/inkling2/kernels/attn_window.cuh), [`glue.cu`](src/models/inkling2/kernels/glue.cu))
+  - Block-table-aware `cp.async.bulk.prefetch.L2.global` read-ahead into Blackwell's L2 cache during `mix_norm` + projections.
 
-**Help wanted:** spare Blackwell compute for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
+---
 
-Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakYWw9G6).
+## Quick Start (Build -> Download Model -> Serve OpenAI API)
 
-<p align="center">
-  <a href="https://github.com/sponsors/jesdga95"><img src="assets/donate/github.svg" height="44" alt="Sponsor on GitHub"></a>
-  <a href="https://ko-fi.com/jesdga"><img src="assets/donate/kofi.svg" height="44" alt="Support on Ko-fi"></a>
-  <a href="https://paypal.me/jesdga"><img src="assets/donate/paypal.svg" height="44" alt="Donate on PayPal"></a>
-</p>
+### Prerequisites
+- NVIDIA Blackwell GPU (`sm_120` RTX PRO 6000 / RTX 50-series, or `sm_121` DGX Spark / RTX Spark N1X), NVIDIA R580+ driver, **CUDA 13.0+** (`nvcc` + cuBLAS).
+- Linux (or WSL2 Ubuntu 24.04 on Windows 11 ARM64/x64), CMake 3.28+, Ninja, GCC 13+, Python 3.12+, and [`uv`](https://docs.astral.sh/uv/) for the API server `.venv`.
 
-## Requirements
+### 1. Clone & Build
+```bash
+git clone https://github.com/arindamcodes/cspeed.git
+cd cspeed
 
-- Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](docs/platforms.md)).
-- Or a DGX Spark or another GB10 machine: Linux Arm64 with its integrated Blackwell GPU (12.1) ([Arm64](docs/arm64.md)).
-- Or an RTX Spark laptop: Windows on Arm with the N1X's integrated Blackwell GPU (12.1) and CUDA 13.4+ ([Arm64](docs/arm64.md#windows-on-arm)).
-- An NVIDIA driver of the R580 branch or newer, and the CUDA 13 toolkit (or its cuBLAS package): Basalt loads cuBLAS at run time.
-- To build: CMake 3.30+ with Ninja and GCC 13+ on Linux, or Visual Studio 2022+ with its C++ workload on Windows.
-- Enough system RAM for the experts that do not fit in VRAM.
-- The prebuilt Linux archives need glibc 2.38 and a libstdc++ with `GLIBCXX_3.4.32` (GCC 13's), so they do not run on Ubuntu 22.04 (glibc 2.35). Build from source or use the container image there ([platforms](docs/platforms.md#release-archives)).
-
-## Quick start
-
-Either unpack a prebuilt archive (Linux and Windows, x64 and Arm64) from a
-[release](https://github.com/jesdga95/basalt/releases) and make the server's Python environment in its folder with
-[uv](https://docs.astral.sh/uv/getting-started/installation/):
-
-```sh
-cd basalt-vX.Y.Z-linux-x64
-uv sync                                 # .venv with the packages uv.lock pins, and a Python 3.12+ if the machine has none
+# Build engine + Paged-KV/Cascade unit & GPU parity tests, and sync Python .venv
+./scripts/paged-kv/build.sh --venv --test
 ```
 
-Or build from source, which also makes `.venv` (and fetches uv when it is not installed):
+### 2. Download the Model Pack (~19 GB)
+Downloads `Inkling-2-Mini-NVFP4-MX8.basalt` from Hugging Face (`jesdga/Inkling-2-Mini-Basalt`) into `./models/`:
+```bash
+./scripts/paged-kv/download_model.sh
 
-```sh
-git clone https://github.com/jesdga95/basalt
-cd basalt
-cmake --workflow --preset release       # every model: bin/basalt, bin/basalt-bench, bin/basalt-vision, and .venv
+# Optional overrides:
+# MODEL_DIR=/path/to/models HF_TOKEN=hf_xxx ./scripts/paged-kv/download_model.sh
 ```
 
-Optional, to build only some models:
+### 3. Start the OpenAI-Compatible API Server (Env-Configurable)
+Configure `PORT` and any engine parameters directly via environment variables:
 
-```sh
-cmake --preset release -DBASALT_MODELS=qwen4exp
-cmake --build --preset release
+```bash
+# Default: port 8000, FP8 KV (fastest concurrent throughput), max 16 running
+PORT=8000 ./scripts/paged-kv/serve.sh
+
+# RTX PRO 6000 Blackwell 96 GB — 64 resident chat users growing 2K -> 128K (NVFP4 fits all 64 @ 128K in VRAM!)
+PORT=8000 HOST=0.0.0.0 KV_FORMAT=nvfp4 MAX_CONTEXT=131072 MAX_RUNNING=24 MAX_QUEUE=128 PAGED_KV_EVICTION=lru ./scripts/paged-kv/serve.sh
+
+# Custom port + LFU eviction + Bearer API key
+PORT=8080 KV_FORMAT=fp8 PAGED_KV_EVICTION=lfu API_KEY=my-secret ./scripts/paged-kv/serve.sh
 ```
 
-The preset builds with Ninja on Linux and with Visual Studio on Windows, so no Developer prompt is needed. A build of
-some models only, the tests, or a generator of your own: [building](docs/building.md).
+#### Environment Variables for `scripts/paged-kv/serve.sh`
 
-Then check the machine. `basalt doctor` names each missing piece (driver, GPU, cuBLAS, Python packages) in one line with
-its fix, and `basalt serve` runs the same checks before it starts. The Windows archive needs the CUDA 13 cuBLAS DLLs at
-run time — `cublas64_13.dll` and `cublasLt64_13.dll` — beside `basalt.exe` or on `PATH`; `doctor` names the cuBLAS DLL
-it could not load:
+| Variable | Default | Description |
+|---|---|---|
+| `PORT` | `8000` | HTTP port for the OpenAI API server |
+| `HOST` | `127.0.0.1` | Bind address (`0.0.0.0` for LAN/container access) |
+| `MODEL_PATH` | `./models/Inkling-2-Mini-NVFP4-MX8.basalt` | Path to `.basalt` model pack |
+| `MODEL_ALIAS` | `cogitx-slm-moe` | OpenAI model ID exposed on `/v1/models` |
+| `KV_FORMAT` | `fp8` | KV cache format: `fp8` (fastest), `nvfp4` (max capacity — 10 KiB/tok), `int8`, `fp16` |
+| `MAX_CONTEXT` | `32768` | Maximum context length per request (supports up to `131072` / `262144`) |
+| `MAX_RUNNING` | `16` | Maximum simultaneously decoding sequences (up to `64`) |
+| `MAX_QUEUE` | `64` | Maximum queued HTTP requests |
+| `PAGED_KV` | `true` | Enable Modular MAX-style Paged-KV + Radix Trie + Cascade TC attention |
+| `PAGED_KV_EVICTION` | `lru` | Unreferenced Radix leaf eviction policy: `lru` or `lfu` |
+| `PAGED_KV_BLOCKS` | `0` | Fixed 32-token block count (`0` = auto from available KV VRAM pool) |
+| `PAGED_KV_SNAPSHOT_MIB` | `0` | Host RAM cap in MiB for hybrid boundary snapshots (`0` = auto: 25% of RAM, 2–32 GiB) |
+| `REASONING_EFFORT` | `none` | Default `reasoning_effort`: `none`, `minimal`, `low`, `medium`, `high`, `max` |
+| `VRAM_RESERVE_MIB` | `2048` | VRAM headroom reserved for OS/display |
+| `RAM_RESERVE_MIB` | `2048` | System RAM headroom reserved |
+| `API_KEY` | *(empty)* | Optional Bearer token required on `/v1/*` |
 
-```sh
-bin/basalt doctor
+---
+
+## Using the OpenAI-Compatible API
+
+### Smoke Test (Health, `/v1/models`, Chat, 4-Way Shared-Prefix Concurrency)
+```bash
+PORT=8000 python3 ./scripts/paged-kv/test_openai_api.py
 ```
 
-On Windows, run `.\bin\basalt.exe doctor` from PowerShell.
-
-This example uses one Blackwell card. From the Basalt folder, download the [Qwen4 NVFP4 pack](docs/models/qwen4-35b-a3b.md):
-
-```sh
-uv tool run --from huggingface-hub hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models
+### `curl`
+```bash
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "cogitx-slm-moe",
+    "messages": [{"role": "user", "content": "Explain PagedAttention in 3 bullets."}],
+    "reasoning_effort": "none",
+    "max_tokens": 256,
+    "stream": false
+  }'
 ```
 
-`uv tool run` runs the Hugging Face CLI in a separate Python environment. If CMake fetched `uv` during a source build,
-replace `uv` in the command with the executable path printed after `made by` in the configure output. Quote the path if it
-contains spaces. In PowerShell, use `& "<path-to-uv.exe>" tool run ...`.
+### Python OpenAI SDK (Streaming, Tool Calling & Reasoning)
+```python
+from openai import OpenAI
 
-Put the settings in `basalt_config.json`:
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local")
 
-```json
-{
-  "version": 2,
-  "models": [{ "model": "models/Qwen4-35B-A3B-NVFP4.basalt", "alias": "qwen4", "gpu": 0, "kv": "int8", "max-context": 8192 }],
-  "server": { "port": 8080 }
-}
+stream = client.chat.completions.create(
+    model="cogitx-slm-moe",
+    messages=[{"role": "user", "content": "Write a CUDA warp reduction helper."}],
+    max_tokens=512,
+    stream=True,
+    stream_options={"include_usage": True},
+    extra_body={"reasoning_effort": "medium"},
+)
+for chunk in stream:
+    if chunk.choices and chunk.choices[0].delta.content:
+        print(chunk.choices[0].delta.content, end="", flush=True)
 ```
 
-```sh
-bin/basalt serve --config basalt_config.json
+---
+
+## Verified Benchmarks (NVIDIA RTX Spark N1X — Blackwell `sm_121`, 31 GiB VRAM)
+
+### Decode Attention Kernel Roofline (8,192 shared prefix + 256 tail, `inkling2_roofline_probe`)
+
+| KV Format & Slots | Pre-Opt Paged-KV | **Blackwell PTX + Cascade TC** | Kernel Speedup |
+|---|---:|---:|---:|
+| **NVFP4 @ C=16** | `0.735 ms` (`2.26 TFLOPS`) | **`0.101 ms`** (`16.46 TFLOPS`, `1,715 GB/s`) | **7.28×** |
+| **NVFP4 @ C=32** | `1.478 ms` (`2.25 TFLOPS`) | **`0.247 ms`** (`13.47 TFLOPS`, `1,403 GB/s`) | **5.98×** |
+| **FP8 @ C=16** | `0.625 ms` (`2.66 TFLOPS`) | **`0.149 ms`** (`11.15 TFLOPS`, `1,859 GB/s`) | **4.19×** |
+| **FP8 @ C=32** | `1.259 ms` (`2.64 TFLOPS`) | **`0.273 ms`** (`12.16 TFLOPS`, `2,026 GB/s`) | **4.61×** |
+| **INT8 @ C=16** | `0.816 ms` (`2.04 TFLOPS`) | **`0.177 ms`** (`9.41 TFLOPS`, `1,764 GB/s`) | **4.61×** |
+| **INT8 @ C=32** | `1.666 ms` (`1.99 TFLOPS`) | **`0.324 ms`** (`10.25 TFLOPS`, `1,922 GB/s`) | **5.14×** |
+
+### End-to-End 26B Concurrent HTTP Serving (~10.8K Shared System Prompt, `max_tokens=192`, DSpark ON)
+
+| Configuration | C=1 User tok/s | C=8 Agg tok/s | **C=16 Wall** | **C=16 Agg tok/s (User)** | **C=16 TTFT p95** | Speedup vs Stock |
+|---|---:|---:|---:|---:|---:|---:|
+| Stock Basalt v0.8.0 (`int8`) | `77.8` | `59.7` | `46.37s` | `66.3` (`6.7/u`) | `29,885 ms` | `1.00×` |
+| **cspeed (`fp8` + Cascade)** | `76.2` | **`189.1`** | **`11.98s`** | **`256.4`** (**`19.6/u`**) | **`1,603 ms`** | **`3.87×`** |
+| **cspeed (`int8` + Cascade)** | **`78.6`** | `175.4` | **`14.59s`** | **`210.6`** (`17.6/u`) | **`1,561 ms`** | **`3.18×`** |
+| **cspeed (`nvfp4` + Cascade)** | `71.7` | `180.5` | **`15.14s`** | **`202.8`** (`17.9/u`) | **`1,890 ms`** | **`3.06×`** (456K KV cap) |
+
+### Accuracy & Verification
+- **20-Task Objective Accuracy Suite** (5 NIAH @ 6K + 5 Math + 5 Code + 5 JSON): `fp8`, `nvfp4`, and `int8` all score **19/20** with **20/20 character-for-character match to Stock FP16**.
+- **`--diag-batch-check` (4 slots, `--paged-kv`)**: PASS on `nvfp4`, `fp8`, and `int8`.
+- **Unit & GPU Parity Tests**: `./build/paged_kv_manager_test` (10K-step invariant fuzz + 64-resident-user linear snapshot pruning test) and `./build/inkling2_paged_kv_parity` (FP16/FP8/INT8/NVFP4 + Cascade GPU parity).
+
+---
+
+## Reproducing Benchmarks
+```bash
+# 1. GPU roofline & Cascade microbenchmark
+./build/inkling2_roofline_probe
+
+# 2. Concurrent HTTP multi-user benchmark against a running server
+PORT=8000 python3 ./benchmarks/paged-kv/bench_concurrent.py \
+  --url http://127.0.0.1:8000/v1 --model cogitx-slm-moe --levels 1,4,8,16
 ```
 
-On Windows, start it with `.\bin\basalt.exe serve --config basalt_config.json`. The console logs `loaded` when the weights are ready. A client can check the `loaded` field at `http://127.0.0.1:8080/health`.
-
-Send the first message with the OpenAI-compatible API:
-
-```sh
-curl -sS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
-```
-
-In PowerShell:
-
-```powershell
-$body = '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
-(Invoke-RestMethod -Uri 'http://127.0.0.1:8080/v1/chat/completions' -Method Post -ContentType 'application/json' -Body $body).choices[0].message.content
-```
-
-See [configuration](docs/configuration/index.md) and [example configurations](docs/configuration/examples.md) for other context sizes and multi-GPU setups.
-The server's own API reference is at `/openapi.json`, rendered as Swagger UI at `/docs` and ReDoc at `/redoc` ([api](docs/api.md)).
-
-## Models
-
-| Model | Context | Drafter | Images | Pack | Precision |
-|---|---|---|---|---|---|
-| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K, longer with YaRN | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [precision](docs/precision/qwen38-flash-next.md) |
-| [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt) ([STQ](docs/models/deepseek41.md#community-stq-packs)) | [precision](docs/precision/deepseek41.md) |
-| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) | [precision](docs/precision/qwen38-27b.md) |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | DFlash 2, MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) ([STQ](docs/models/qwen4-35b-a3b.md#community-stq-packs)) | [precision](docs/precision/qwen4-35b-a3b.md) |
-| [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) | [precision](docs/precision/qwen36-35b-a3b.md) |
-| [Hy4-flash](docs/models/hy4-flash.md) | 1M | DFly2 | yes | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) ([hybrids](docs/models/hy4-flash.md#community-hybrid-packs)) | [precision](docs/precision/hy4-flash.md) |
-| [Inkling 2 Mini](docs/models/inkling2.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) | [precision](docs/precision/inkling2.md) |
-| [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | DSpark | no | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) | [precision](docs/precision/ernie55.md) |
-| [Gemma 4](docs/models/gemma4.md) | 262K | assistant drafter | 26B A4B and 31B | [Hugging Face](https://huggingface.co/jesdga/Gemma-4-Basalt) | [precision](docs/precision/gemma4.md) |
-| [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | the pack's own | next-n, off by default | no | [convert from Unsloth's GGUFs](docs/models/glm-5-3-flash.md#pack) | [precision](docs/models/glm-5-3-flash.md#against-the-bf16-reference) |
-
-Every model reads documents (PDF, text), and its drafter is on by default unless the table says otherwise.
-
-STQ-Trellis (`v8`) packs use mixed-bitrate per-expert trellis quantization (1.50 to 4.00 bpw) for smaller VRAM/RAM footprints; supported for DeepSeek-V4.1-Flash (single GPU, two-GPU `--gpu-mode split`, and multi-GPU `--gpu-mode peer`, with lower KLD at matched size) and Qwen4-35B-A3B (single GPU), with further models to follow.
-
-All models compared, with each one's context limit, flags and cards: [models](docs/models/index.md).
-
-## Video
-
-Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B read video; DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and GLM-5.3-Flash do not. A video is named like an image in a chat message, and needs
-`--vision` and FFmpeg on the machine. Flash-Next decodes frames on the GPU with NVDEC; the 27B decodes them on the CPU.
-How a request names a video, and the limits: [video](docs/running.md#video).
-
-## Documentation
-
-- **About:** [what Basalt is and who makes it](docs/about.md).
-- **Run:** [running](docs/running.md), [metrics for sizing](docs/metrics.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
-  [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
-  [documents](docs/configuration/documents.md),
-  [diagnostics](docs/configuration/diagnostics.md), [platforms](docs/platforms.md).
-- **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md), [DeepSeek](docs/models/deepseek41.md),
-  [Qwen3.8-27B](docs/models/qwen38-27b.md), [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md), [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md), [Hy4-flash](docs/models/hy4-flash.md), [Inkling 2 Mini](docs/models/inkling2.md),
-  [ERNIE-5.5-Flash](docs/models/ernie55.md), [Gemma 4](docs/models/gemma4.md),
-  [the `.basalt` file](docs/model-file.md), [file format changes](docs/basalt-file-changelog.md).
-- **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality-suite.md).
-- **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md),
-  [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
-- **Coding agents:** In a Basalt checkout, ask your agent to read [AGENTS.md](AGENTS.md) and follow [CONTRIBUTING.md](CONTRIBUTING.md) before changing or benchmarking Basalt.
-
-## Credits
-
-- **Code:** [Strata](https://github.com/Niko1221/Strata), the project Basalt forks (MIT); [Infernix](https://github.com/Wallawalla47/Infernix)
-  (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
-  (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert
-  kernels are adapted. Licences: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
-- **Models:** [Qwen](https://huggingface.co/Qwen), [DeepSeek](https://huggingface.co/deepseek-ai), [Tencent](https://huggingface.co/tencent) (Hy4-flash), Thinking Machines Lab (Inkling 2 Mini), [Baidu](https://huggingface.co/baidu) (ERNIE-5.5-Flash) and [Google](https://huggingface.co/google) (Gemma 4), under the licences on their cards;
-  [Unsloth](https://huggingface.co/unsloth)'s GGUFs; [NVIDIA](https://huggingface.co/nvidia)'s NVFP4 checkpoints;
-  [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4)'s NVFP4 27B (Apache-2.0); [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)'s DFlash 2 drafter.
-
-Thank you to everyone who has [contributed](https://github.com/jesdga95/basalt/graphs/contributors) or
-[sponsored](https://github.com/sponsors/jesdga95) the project.
-
-## License
-
-MIT, see [LICENSE](LICENSE).
+## License & Attribution
+Built on top of [Basalt v0.8.0](https://github.com/jesdga95/basalt) (MIT License, Copyright (c) 2026 Jesús Gulfo). See [`LICENSE`](LICENSE).

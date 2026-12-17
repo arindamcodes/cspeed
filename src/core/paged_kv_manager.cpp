@@ -284,22 +284,24 @@ void PagedKVCacheManager::enforce_snapshot_budget_locked() {
     while (snapshot_bytes_ > cfg_.max_snapshot_bytes && snapshot_count_ > 1) {
         int32_t best_node = -1;
         int64_t best_off = -1;
-        bool best_idle = false;
+        int best_tier = -1;  // higher tier = evict first: 3=idle leaf, 2=idle non-root-branch, 1=idle root/fork, 0=active
         uint64_t best_primary = UINT64_MAX;
         uint64_t best_secondary = UINT64_MAX;
         for (const RadixNode& n : nodes_) {
             if (!n.alive || n.id == 0 || n.snapshots.empty()) continue;
             const bool idle = (n.busy_blocks == 0);
+            const bool shared_branch = (n.parent_id == 0 || n.children.size() > 1);
+            const int tier = !idle ? 0 : (shared_branch ? 1 : (n.children.empty() ? 3 : 2));
             const EvictKey k = evict_key_of(n);
             const bool better = (best_node < 0) ||
-                                (idle && !best_idle) ||
-                                (idle == best_idle &&
+                                (tier > best_tier) ||
+                                (tier == best_tier &&
                                  (k.primary < best_primary ||
                                   (k.primary == best_primary && k.secondary < best_secondary)));
             if (better) {
                 best_node = n.id;
                 best_off = n.snapshots.begin()->first;
-                best_idle = idle;
+                best_tier = tier;
                 best_primary = k.primary;
                 best_secondary = k.secondary;
             }
@@ -649,6 +651,33 @@ void PagedKVCacheManager::commit_prefix(int32_t seq_id, const int32_t* tokens, i
                     tn.snapshots.emplace(off, *snapshot);
                     snapshot_bytes_ += snapshot->bytes();
                     ++snapshot_count_;
+                }
+                // Prune superseded earlier-turn snapshots along this user's strictly linear branch
+                // (never pruning direct children of root or multi-user fork points).
+                if (tn.parent_id != 0 && tn.children.empty()) {
+                    for (auto it = tn.snapshots.begin(); it != tn.snapshots.end(); ) {
+                        if (it->first < off) {
+                            snapshot_bytes_ -= it->second.bytes();
+                            --snapshot_count_;
+                            it = tn.snapshots.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
+                int32_t anc_id = tn.parent_id;
+                while (anc_id > 0) {
+                    RadixNode& anc = nodes_[(size_t) anc_id];
+                    if (anc.parent_id == 0 || anc.children.size() > 1) break;
+                    if (!anc.snapshots.empty()) {
+                        for (const auto& [soff, sdat] : anc.snapshots) {
+                            (void) soff;
+                            snapshot_bytes_ -= sdat.bytes();
+                            --snapshot_count_;
+                        }
+                        anc.snapshots.clear();
+                    }
+                    anc_id = anc.parent_id;
                 }
                 enforce_snapshot_budget_locked();
                 break;

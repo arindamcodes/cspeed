@@ -48,6 +48,7 @@ inline constexpr int suffix_draft = 3;
 inline constexpr int spec = 0;
 inline constexpr int draft_experts = 32;
 inline constexpr int64_t paged_kv_blocks = 0;
+inline constexpr int64_t paged_kv_snapshot_mib = 0;
 inline constexpr int mtp_max_t = 0;
 inline constexpr double expert_profile_save_every = 10.0;
 inline constexpr int expert_cache = 0;

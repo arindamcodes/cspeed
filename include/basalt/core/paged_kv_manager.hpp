@@ -36,7 +36,7 @@ struct PagedKvConfig {
     PagedEvictionPolicy eviction = PagedEvictionPolicy::Lru;
     bool enable_prefix_cache = true;
     bool enable_cow = true;
-    size_t max_snapshot_bytes = 2048ull << 20;  ///< host RAM cap for hybrid boundary snapshots (2 GiB default)
+    size_t max_snapshot_bytes = 8192ull << 20;  ///< host RAM cap for hybrid boundary snapshots (8 GiB default)
 };
 
 struct CopyOnWriteOp {

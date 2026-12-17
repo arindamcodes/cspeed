@@ -176,6 +176,7 @@
     "paged-kv": {"type": "boolean", "description": "enable Modular MAX-style PagedKVCacheManager (32-token blocks, Radix Trie prefix cache, CoW fork, LRU/LFU eviction)"},
     "paged-kv-eviction": {"enum": ["lru", "lfu"], "description": "eviction policy for unreferenced Radix Trie leaves under --paged-kv: lru (default) or lfu"},
     "paged-kv-blocks": {"type": ["string", "number"], "description": "number of 32-token physical KV blocks for --paged-kv (0 = auto from available KV pool VRAM)"},
+    "paged-kv-snapshot-mib": {"type": ["string", "number"], "description": "host RAM cap in MiB for --paged-kv hybrid boundary snapshots (0 = auto: 25% of RAM, clamped 2..32 GiB)"},
     "mtp-max-t": {"type": ["string", "number"], "description": "Flash-Next only. Caps the MTP's own windows."},
     "control-vector-scaled": {"type": ["string", "number"], "description": "Flash-Next only. Vectors with their scales."},
     "control-vector": {"type": ["string", "number"], "description": "Flash-Next only. A vector at scale 1."},

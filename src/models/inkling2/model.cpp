@@ -1,3 +1,6 @@
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 // src/models/inkling2/model.cpp - loads an Inkling 2 pack: every weight to the main card (with the layer split the later
 // layers' to the second), the embedding to mapped host memory, then the context sized from what the weights leave.
 #include "models/inkling2/model_internal.hpp"
@@ -820,14 +823,29 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         pcfg.eviction = (req.paged_kv_eviction == "lfu") ? core::PagedEvictionPolicy::Lfu : core::PagedEvictionPolicy::Lru;
         pcfg.enable_prefix_cache = true;
         pcfg.enable_cow = true;
+        if (req.paged_kv_snapshot_mib > 0) {
+            pcfg.max_snapshot_bytes = (size_t) req.paged_kv_snapshot_mib << 20;
+        } else {
+            size_t auto_bytes = 8192ull << 20;
+#if !defined(_WIN32)
+            const long pages = sysconf(_SC_PHYS_PAGES);
+            const long page_sz = sysconf(_SC_PAGE_SIZE);
+            if (pages > 0 && page_sz > 0) {
+                const size_t total_ram = (size_t) pages * (size_t) page_sz;
+                auto_bytes = std::clamp<size_t>(total_ram / 4, 2048ull << 20, 32768ull << 20);
+            }
+#endif
+            pcfg.max_snapshot_bytes = auto_bytes;
+        }
         paged_mgr_ = std::make_unique<core::PagedKVCacheManager>(pcfg);
         paged_num_blocks_ = want_blocks;
         paged_kv_ = true;
         basalt::log::info("basalt inkling2",
                           "paged-kv enabled (MAX-style): %d physical blocks (%lld tokens, %.0f MiB, block_size=%d, eviction=%s, "
-                          "radix-trie+CoW; %.0f MiB left for sliding-window rings/drafter)",
+                          "radix-trie+CoW, snap_ram=%.0f MiB; %.0f MiB left for sliding-window rings/drafter)",
                           want_blocks, (long long) want_blocks * kKvBlockSize, (double) total_paged_bytes / (double) kMiB,
                           kKvBlockSize, core::paged_eviction_name(pcfg.eviction),
+                          (double) pcfg.max_snapshot_bytes / (double) kMiB,
                           (double) kv_pool_[0].pool.budget() / (double) kMiB);
     }
     model::Result r;

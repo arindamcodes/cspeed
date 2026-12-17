@@ -148,6 +148,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::paged_kv: o.paged_kv = true; break;
     case Flag::paged_kv_eviction: o.paged_kv_eviction = text; break;
     case Flag::paged_kv_blocks: o.paged_kv_blocks = v.number; break;
+    case Flag::paged_kv_snapshot_mib: o.paged_kv_snapshot_mib = v.number; break;
     case Flag::gap_warnings: {
         diag.gap_warnings = true;
         const bool eq = word.size() > 14 && word[14] == '=';   // the value after the =

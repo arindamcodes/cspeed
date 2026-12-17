@@ -13,6 +13,7 @@
 #   PAGED_KV            (default: true)         Enable Modular MAX-style PagedKVCacheManager + Cascade
 #   PAGED_KV_EVICTION   (default: lru)          Radix Trie leaf eviction policy: lru | lfu
 #   PAGED_KV_BLOCKS     (default: 0)            Fixed 32-token block count (0 = auto from VRAM pool)
+#   PAGED_KV_SNAPSHOT_MIB (default: 0)          Host RAM cap in MiB for hybrid boundary snapshots (0 = auto 25% RAM, 2..32 GiB)
 #   REASONING_EFFORT    (default: none)         Default reasoning_effort: none|minimal|low|medium|high|max
 #   GPU_INDEX           (default: 0)            CUDA GPU index
 #   VRAM_RESERVE_MIB    (default: 2048)         VRAM headroom reserved for OS/graphics
@@ -40,6 +41,7 @@ MAX_QUEUE="${MAX_QUEUE:-64}"
 PAGED_KV="${PAGED_KV:-true}"
 PAGED_KV_EVICTION="${PAGED_KV_EVICTION:-lru}"
 PAGED_KV_BLOCKS="${PAGED_KV_BLOCKS:-0}"
+PAGED_KV_SNAPSHOT_MIB="${PAGED_KV_SNAPSHOT_MIB:-0}"
 REASONING_EFFORT="${REASONING_EFFORT:-none}"
 GPU_INDEX="${GPU_INDEX:-0}"
 VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-2048}"
@@ -80,7 +82,7 @@ if [[ -z "${PYTHON_BIN:-}" ]]; then
 fi
 
 export MODEL_PATH MODEL_ALIAS GPU_INDEX KV_FORMAT MAX_CONTEXT MAX_RUNNING REASONING_EFFORT
-export VRAM_RESERVE_MIB RAM_RESERVE_MIB PAGED_KV PAGED_KV_EVICTION PAGED_KV_BLOCKS HOST PORT MAX_QUEUE API_KEY
+export VRAM_RESERVE_MIB RAM_RESERVE_MIB PAGED_KV PAGED_KV_EVICTION PAGED_KV_BLOCKS PAGED_KV_SNAPSHOT_MIB HOST PORT MAX_QUEUE API_KEY
 # Re-run config writer with exported env vars
 python3 - "${CONFIG_OUT}" <<'PYEOF'
 import json, os, sys
@@ -106,6 +108,9 @@ model_entry = {
 blocks = int(os.environ["PAGED_KV_BLOCKS"])
 if blocks > 0:
     model_entry["paged-kv-blocks"] = blocks
+snap_mib = int(os.environ["PAGED_KV_SNAPSHOT_MIB"])
+if snap_mib > 0:
+    model_entry["paged-kv-snapshot-mib"] = snap_mib
 
 server_cfg = {
     "host": os.environ["HOST"],

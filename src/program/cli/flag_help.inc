@@ -167,6 +167,7 @@
 "  --paged-kv           enable Modular MAX-style PagedKVCacheManager (32-token blocks, Radix Trie prefix cache, CoW fork, LRU/LFU eviction)\n"
 "  --paged-kv-eviction lru|lfu  eviction policy for unreferenced Radix Trie leaves under --paged-kv: lru (default) or lfu\n"
 "  --paged-kv-blocks N  number of 32-token physical KV blocks for --paged-kv (0 = auto from available KV pool VRAM)\n"
+"  --paged-kv-snapshot-mib N  host RAM cap in MiB for --paged-kv hybrid boundary snapshots (0 = auto: 25% of RAM, clamped 2..32 GiB)\n"
 "  --mtp-max-t M        cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)\n"
 "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
 "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
