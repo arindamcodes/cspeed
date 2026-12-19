@@ -60,6 +60,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     }
     if (const model::Result done = end_call("the window failed"); !done.ok()) return done;
     stale_ = false;
+    stream_dirty_ = true;
     if (heat_tally_ && !m_.submit_loan(r.pos + kLoanLagRows)) return wedged();
     return {};
 }
@@ -121,26 +122,133 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     const bk::WindowSegs wsegs = v.w.device_segs();
     int max_seg_rows = 1;
     for (int i = 0; i < wsegs.n; ++i) max_seg_rows = std::max(max_seg_rows, wsegs.row0[i + 1] - wsegs.row0[i]);
+    batch_max_seg_rows_ = max_seg_rows;
     key.push_back((uint64_t) stage(v.w.tokens.data(), nullptr, v.w.rows, 0, v.w.positions.data(), &wsegs));
     const int m_rows = max_seg_rows * (kHeads / kKvHeads);
     key.push_back((uint64_t) (m_rows > 16 ? (m_rows + 31) / 32 : 0));
-    shared_prefix_keys_ = 0;
-    if (m_.paged_kv() && v.n >= 2 && !v.w.positions.empty()) {
-        const auto& s0 = *static_cast<const Session*>(v.ss[0]);
-        size_t common_blks = s0.host_bt_.size();
-        for (int i = 1; i < v.n && common_blks > 0; ++i) {
-            const auto& si = *static_cast<const Session*>(v.ss[i]);
-            common_blks = std::min(common_blks, si.host_bt_.size());
-            size_t match = 0;
-            while (match < common_blks && s0.host_bt_[match] == si.host_bt_[match] && s0.host_bt_[match] >= 0) ++match;
-            common_blks = match;
-        }
-        int32_t min_pos = v.w.positions[0];
-        for (int32_t p : v.w.positions) min_pos = std::min(min_pos, p);
-        const int32_t spk = std::min<int32_t>((int32_t) common_blks * kKvBlockSize, std::max<int32_t>(0, min_pos)) & ~63;
-        if (spk >= 256) shared_prefix_keys_ = spk;
+
+    // Upload per-visit SegCaches[v.n] into stable device buffer ONLY when the active session list changes (0 ns on steady steps!).
+    bool seg_changed = ((int) sh_->last_seg_ss.size() != v.n);
+    if (!seg_changed) {
+        for (int i = 0; i < v.n; ++i)
+            if (sh_->last_seg_ss[(size_t) i] != (const void*) v.ss[i]) { seg_changed = true; break; }
     }
-    key.push_back((uint64_t) (shared_prefix_keys_ >> 6));
+    if (seg_changed) {
+        const size_t n_visits = g_.visits.size();
+        for (size_t slot = 0; slot < n_visits; ++slot) {
+            SegCaches* dst = sh_->seg_c_h + slot * bk::kWindowSegsMax;
+            for (int i = 0; i < v.n; ++i) {
+                const VisitCache& c = static_cast<const Session*>(v.ss[i])->vc_[slot];
+                dst[i] = {c.k, c.v, c.k_ring, c.v_ring, c.a_ring, c.m_ring, c.block_table};
+            }
+        }
+        for (int card = 0; card < m_.cards(); ++card) {
+            const core::OnDevice on(m_.card_device(card));
+            cudaMemcpyAsync(lane_[card].x->seg_c_d_, sh_->seg_c_h,
+                            n_visits * (size_t) bk::kWindowSegsMax * sizeof(SegCaches),
+                            cudaMemcpyHostToDevice, lane_[card].stream);
+        }
+        if (sh_->ds_batch && sh_->ds_batch->on() && !sh_->ds_batch->is_dflash2()) {
+            DsparkHook* hooks[bk::kWindowSegsMax] = {};
+            for (int i = 0; i < v.n; ++i) hooks[i] = &static_cast<Session*>(v.ss[i])->dspark_;
+            sh_->ds_batch->stage_commit(hooks, v.n, lane_[0].stream);
+        }
+        sh_->last_seg_ss.resize((size_t) v.n);
+        for (int i = 0; i < v.n; ++i) sh_->last_seg_ss[(size_t) i] = (const void*) v.ss[i];
+    }
+
+    // Build Multi-Family CascadePlan: partition batch segments into shared-prefix families (>= 2 segments sharing >= 256 keys).
+    shared_prefix_keys_ = 0;
+    cascade_total_tiles_ = 0;
+    cascade_has_independent_ = 0;
+    if (m_.paged_kv() && v.n >= 2 && !v.w.positions.empty()) {
+        constexpr size_t kMinBlks = 256 / kKvBlockSize;
+        struct Cluster {
+            int segs[bk::kWindowSegsMax];
+            int count = 0;
+        };
+        Cluster clusters[bk::kWindowSegsMax];
+        int n_clusters = 0;
+        for (int i = 0; i < v.n; ++i) {
+            const auto& si = *static_cast<const Session*>(v.ss[i]);
+            if (si.host_bt_.size() < kMinBlks) continue;
+            bool valid_head = true;
+            for (size_t b = 0; b < kMinBlks; ++b)
+                if (si.host_bt_[b] < 0) { valid_head = false; break; }
+            if (!valid_head) continue;
+            int found = -1;
+            for (int ci = 0; ci < n_clusters; ++ci) {
+                const auto& sr = *static_cast<const Session*>(v.ss[clusters[ci].segs[0]]);
+                if (std::memcmp(sr.host_bt_.data(), si.host_bt_.data(), kMinBlks * sizeof(int32_t)) == 0) {
+                    found = ci;
+                    break;
+                }
+            }
+            if (found >= 0) {
+                clusters[found].segs[clusters[found].count++] = i;
+            } else {
+                clusters[n_clusters].segs[0] = i;
+                clusters[n_clusters].count = 1;
+                ++n_clusters;
+            }
+        }
+        CascadePlan& plan = *sh_->cascade_h;
+        plan = CascadePlan{};
+        int row_cursor = 0;
+        for (int ci = 0; ci < n_clusters && plan.n_groups < kMaxCascadeGroups; ++ci) {
+            if (clusters[ci].count < 2) continue;
+            const int ref_seg = clusters[ci].segs[0];
+            const auto& sref = *static_cast<const Session*>(v.ss[ref_seg]);
+            size_t common_blks = sref.host_bt_.size();
+            for (int k = 1; k < clusters[ci].count && common_blks > 0; ++k) {
+                const auto& sk = *static_cast<const Session*>(v.ss[clusters[ci].segs[k]]);
+                common_blks = std::min(common_blks, sk.host_bt_.size());
+                size_t match = 0;
+                while (match < common_blks && sref.host_bt_[match] == sk.host_bt_[match] && sref.host_bt_[match] >= 0) ++match;
+                common_blks = match;
+            }
+            int32_t min_pos = INT32_MAX;
+            int grp_rows = 0;
+            for (int k = 0; k < clusters[ci].count; ++k) {
+                const int sg = clusters[ci].segs[k];
+                const int r0 = wsegs.row0[sg], r1 = wsegs.row0[sg + 1];
+                grp_rows += (r1 - r0);
+                for (int r = r0; r < r1; ++r) min_pos = std::min(min_pos, v.w.positions[(size_t) r]);
+            }
+            const int32_t spk = std::min<int32_t>((int32_t) common_blks * kKvBlockSize, std::max<int32_t>(0, min_pos)) & ~63;
+            if (spk < 256) continue;
+            const int g_tiles = (grp_rows * (kHeads / kKvHeads) + 63) / 64;
+            if (plan.total_tiles + g_tiles > kMaxCascadeTiles) continue;
+            const int gid = plan.n_groups++;
+            plan.groups[gid] = {row_cursor, grp_rows, ref_seg, spk};
+            for (int k = 0; k < clusters[ci].count; ++k) {
+                const int sg = clusters[ci].segs[k];
+                plan.seg_prefix_keys[sg] = spk;
+                for (int r = wsegs.row0[sg]; r < wsegs.row0[sg + 1]; ++r)
+                    plan.row_ids[row_cursor++] = (int16_t) r;
+            }
+            for (int t = 0; t < g_tiles; ++t) {
+                plan.tiles[plan.total_tiles++] = {(uint16_t) gid, (uint16_t) t};
+            }
+        }
+        if (plan.n_groups > 0) {
+            for (int i = 0; i < v.n; ++i)
+                if (plan.seg_prefix_keys[i] == 0) plan.has_independent = 1;
+            cascade_total_tiles_ = plan.total_tiles;
+            cascade_has_independent_ = plan.has_independent;
+            if (!sh_->last_cascade_valid || std::memcmp(&sh_->last_cascade, sh_->cascade_h, sizeof(CascadePlan)) != 0) {
+                for (int card = 0; card < m_.cards(); ++card) {
+                    const core::OnDevice on(m_.card_device(card));
+                    cudaMemcpyAsync(lane_[card].x->cascade_d_, sh_->cascade_h, sizeof(CascadePlan),
+                                    cudaMemcpyHostToDevice, lane_[card].stream);
+                }
+                sh_->last_cascade = *sh_->cascade_h;
+                sh_->last_cascade_valid = true;
+            }
+        }
+    }
+    key.push_back((uint64_t) cascade_total_tiles_);
+    key.push_back((uint64_t) cascade_has_independent_);
     key.push_back(cpu_ = cpu_layers());
     if (cpu_) sh_->cpu->wake();
     if (!check(err)) return false;

@@ -12,9 +12,16 @@
   - Pluggable leaf-first cascading **LRU** and **LFU** eviction (`--paged-kv-eviction lru|lfu`) with strict active-sequence refcount pinning (`busy_blocks`).
 - **Native Blackwell `sm_120a` / `sm_121a` PTX FP4 Kernels** ([`attn_common.cuh`](src/models/inkling2/kernels/attn_common.cuh), [`attn_prompt.cu`](src/models/inkling2/kernels/attn_prompt.cu), [`prep.cuh`](src/models/inkling2/kernels/prep.cuh))
   - Replaces software bit-shift NVFP4 unpacking with inline PTX `cvt.rn.f16x2.e2m1x2` + `mul.rn.f16x2` (single-cycle `F2FP.F16.E2M1.UNPACK_B` SASS) and branchless `cvt.rn.satfinite.e2m1x2.f32` KV quantization.
-- **Fused Shared-Prefix Cascade Tensor-Core Decode Attention** ([`attn_cascade.cuh`](src/models/inkling2/kernels/attn_cascade.cuh))
-  - FlashAttention-2 warp-split-M (`BM=64`, register-direct QK → online softmax → P-pack → PV, `34.8 KiB` smem) over the longest common physical block prefix across all concurrent batch segments, reading & dequantizing each shared KV block **once** across `FP16`, `FP8`, `INT8`, and `NVFP4`, then fusing per-slot tails through `attn_combine_kernel`.
-  - 100% CUDA-Graph safe (`shared_prefix_keys >> 6` keyed in `Session::batch_stage`).
+- **Multi-Family Shared-Prefix Cascade Tensor-Core Decode Attention** ([`attn_cascade.cuh`](src/models/inkling2/kernels/attn_cascade.cuh), [`session_decode.cpp`](src/models/inkling2/session_decode.cpp))
+  - FlashAttention-2 warp-split-M (`BM=64`, register-direct QK → online softmax → P-pack → PV, `34.8 KiB` smem) supporting up to **8 distinct shared-prefix families + independent unshared users inside the same batch** via a device-resident `CascadePlan`. Each shared family reads & dequantizes its common physical KV blocks **once** across `FP16`, `FP8`, `INT8`, and `NVFP4`, while independent users run full split-K in the same tail + `attn_combine_kernel` pass.
+  - 100% CUDA-Graph safe (keyed only on `(cascade_total_tiles, cascade_has_independent)` — independent of exact prefix lengths or non-leader slot IDs).
+- **Slot-Agnostic Batch Execution & GPU Event Ordering** ([`batch_driver.hpp`](include/basalt/model/batch_driver.hpp), [`dspark_batch.cpp`](src/models/inkling2/dspark_batch.cpp), [`session_state.cpp`](src/models/inkling2/session_state.cpp))
+  - Replaces `N-1` blocking host `cudaStreamSynchronize` calls per batch with non-blocking GPU-side `cudaEventRecord`/`cudaStreamWaitEvent`.
+  - Routes per-segment target (`SegCaches::c_d`) and DSpark (`DsCommitSegsDev`) cache pointers through stable device tables updated only on session-list change, plus incremental (`first_diff`) block-table H2D uploads and built-in batch CUDA Graph replay telemetry (`hits / total`, captures).
+- **INT8 Compressed DSpark Drafter KV (`dspark_kv_int8`)** ([`model.hpp`](src/models/inkling2/model.hpp), [`memory_plan.cpp`](src/models/inkling2/memory_plan.cpp))
+  - Automatically compresses DSpark drafter full-KV from FP16 (`4 KiB/tok`) to INT8 (`2 KiB/tok`) in both `fp8` and `nvfp4` target KV modes, cutting DSpark KV VRAM & snapshot overhead by 50% and expanding physical full-KV capacity to **322K tokens (`fp8`)** and **516K tokens (`nvfp4`)** on a 31 GiB GPU with zero accuracy or acceptance loss.
+- **Wide-Batch Compact GPU Expert Tile Descriptors** ([`expert_tile.cuh`](src/kernels/cuda/expert_tile.cuh), [`experts.cu`](src/models/inkling2/kernels/experts.cu))
+  - Single-warp GPU tile descriptor builder (`build_tiles_kernel<TT>`) providing `O(1)` tile-to-expert lookup for wide batches (`pairs >= 1024`) while preserving zero extra launch overhead at small concurrency (`C=1..16`).
 - **Fused Solo Paged Cluster & Block-Table L2 Prefetch** ([`attn_window.cuh`](src/models/inkling2/kernels/attn_window.cuh), [`glue.cu`](src/models/inkling2/kernels/glue.cu))
   - Block-table-aware `cp.async.bulk.prefetch.L2.global` read-ahead into Blackwell's L2 cache during `mix_norm` + projections.
 
@@ -144,6 +151,15 @@ for chunk in stream:
 | **cspeed (`int8` + Cascade)** | **`78.6`** | `175.4` | **`14.59s`** | **`210.6`** (`17.6/u`) | **`1,561 ms`** | **`3.18×`** |
 | **cspeed (`nvfp4` + Cascade)** | `71.7` | `180.5` | **`15.14s`** | **`202.8`** (`17.9/u`) | **`1,890 ms`** | **`3.06×`** (456K KV cap) |
 
+### Multi-Family Mixed Batch & 40-Request Slot-Churn Serving (`bench_mixed_families.py`, DSpark INT8 KV ON)
+
+Workload: **Mixed `7+4+4+1`** runs 3 concurrent shared-prefix families (~9.1K, ~6.4K, ~10.3K tokens) **plus 1 independent unshared user** simultaneously in the same batch; **Slot Churn** drives 40 staggered requests (`64..192` tokens) across 16 concurrent slots.
+
+| Mode & KV Pool Capacity | Mixed `7+4+4+1` (16/16) | **40-Req Slot Churn @ 16 Slots** | Cache Hit (Mixed / Churn) |
+|---|---:|---:|---:|
+| **cspeed `fp8`** (`322K` tok KV pool) | **`194.5 tok/s`** (`19.6/u`, `15.66s`) | **`132.9 tok/s`** (`12.5/u`, `38.52s`, p50 TTFT `2.04s`) | `98.7%` / **`99.4%`** |
+| **cspeed `nvfp4`** (**`516K` tok** KV pool) | **`188.3 tok/s`** (`19.4/u`, `16.28s`) | **`135.9 tok/s`** (`12.9/u`, `37.62s`, p50 TTFT `2.53s`) | `98.7%` / **`99.4%`** |
+
 ### Accuracy & Verification
 - **20-Task Objective Accuracy Suite** (5 NIAH @ 6K + 5 Math + 5 Code + 5 JSON): `fp8`, `nvfp4`, and `int8` all score **19/20** with **20/20 character-for-character match to Stock FP16**.
 - **`--diag-batch-check` (4 slots, `--paged-kv`)**: PASS on `nvfp4`, `fp8`, and `int8`.
@@ -159,6 +175,10 @@ for chunk in stream:
 # 2. Concurrent HTTP multi-user benchmark against a running server
 PORT=8000 python3 ./benchmarks/paged-kv/bench_concurrent.py \
   --url http://127.0.0.1:8000/v1 --model cogitx-slm-moe --levels 1,4,8,16
+
+# 3. Multi-family mixed batch (7+4+4+1) + 40-request slot-churn benchmark
+PORT=8000 python3 ./benchmarks/paged-kv/bench_mixed_families.py \
+  --url http://127.0.0.1:8000/v1 --model cogitx-slm-moe --max-tokens 192
 ```
 
 ## License & Attribution

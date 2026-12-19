@@ -208,7 +208,14 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
     aa.gate_ld = ap.ldq;
     aa.q8 = x.xo_;
     aa.block_table = c.block_table;
-    aa.shared_prefix_keys = (view_ && full) ? shared_prefix_keys_ : 0;
+    if (view_ && full && cascade_total_tiles_ > 0) {
+        aa.cascade_plan_d = x.cascade_d_;
+        aa.cascade_total_tiles = cascade_total_tiles_;
+        aa.cascade_has_independent = cascade_has_independent_;
+        aa.shared_prefix_keys = 0;
+    } else {
+        aa.shared_prefix_keys = (view_ && full) ? shared_prefix_keys_ : 0;
+    }
     const Segments seg = segments(v.slot, card);   // a batch window's: each conversation's caches of this visit
     ap.seg = aa.seg = seg;
     // The previous graph bucket bounds the first consecutive row from below.
@@ -318,6 +325,8 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
     ec.x = x.xh_;
     ec.h = x.ex_h_;
     ec.tickets = x.ex_tk_;
+    ec.tiles = x.ex_tiles_;
+    ec.n_tiles = x.ex_ntiles_;
     MoeFinish mf;
     mf.rows = x.ex_rows_;
     mf.w = x.rw_;
@@ -369,13 +378,9 @@ Segments Session::segments(int slot, int card) const {
     Segments s;
     if (!view_) return s;
     s.at_d = lane_[card].x->at_d_;
+    s.c_d = lane_[card].x->seg_c_d_ + (size_t) slot * bk::kWindowSegsMax;
     s.n_segs = view_->n;
-    s.max_seg_rows = 1;
-    for (int i = 0; i < view_->n; ++i) {
-        s.max_seg_rows = std::max(s.max_seg_rows, view_->w.segs[(size_t) i].rows);
-        const VisitCache& c = static_cast<const Session*>(view_->ss[i])->vc_[(size_t) slot];
-        s.c[i] = {c.k, c.v, c.k_ring, c.v_ring, c.a_ring, c.m_ring, c.block_table};
-    }
+    s.max_seg_rows = batch_max_seg_rows_;
     return s;
 }
 

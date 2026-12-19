@@ -749,7 +749,7 @@ __global__ void __launch_bounds__(128) prepare_kernel(AttnPrep a) {
         const bk::WindowSegs& at = seg_table(a.seg);
         const int k = bk::seg_of(at, r);
         const bool b = at.n > 0;
-        const SegCaches& sc = a.seg.c[k];
+        const SegCaches& sc = seg_cache(a.seg, k);
         float* ring = w ? (b ? sc.v_ring : a.v_ring) : (b ? sc.k_ring : a.k_ring);
         void* cache = w ? (b ? sc.v : a.v_cache) : (b ? sc.k : a.k_cache);
         float val[4], raw[4], f, scale[2] = {};
@@ -789,7 +789,7 @@ __global__ void __launch_bounds__(kThreads) post_attn_kernel(PostAttn a) {
     // a batch window's row: its conversation's ring, and its rows of the window from its segment's first
     const bk::WindowSegs& at = seg_table(a.seg);
     const int sk = bk::seg_of(at, r), first = at.n > 0 ? at.row0[sk] : 0;
-    float* const ring = at.n > 0 ? a.seg.c[sk].a_ring : a.ring;
+    float* const ring = at.n > 0 ? seg_cache(a.seg, sk).a_ring : a.ring;
     float v[kMaxMix][kPer];
     const int nb = a.n_blocks + (a.boundary ? 1 : 0), n = nb + 1;
 #pragma unroll

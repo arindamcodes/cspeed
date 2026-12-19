@@ -4,6 +4,7 @@
 namespace basalt::models::inkling2 {
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+    stream_dirty_ = true;
     std::optional<core::OnDevice> on;
     if (r.beside) on.emplace(m_.device());
     std::unique_lock<std::recursive_mutex> place(m_.placement_mu());

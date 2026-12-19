@@ -78,6 +78,17 @@ bool DsparkBatch::init(const DsparkWeights* w, int max_sessions, int max_rows, i
     c_kb_ = f((size_t) max_rows * kKV);
     c_vb_ = f((size_t) max_rows * kKV);
     c_act_ = dev(bk::native_q8_1_bytes(kE, max_rows), ok);
+    c_segs_d_ = static_cast<DsCommitSegsDev*>(dev((size_t) kDsMaxLayers * sizeof(DsCommitSegsDev), ok));
+    if (ok) {
+        void* sh = nullptr;
+        if (cudaHostAlloc(&sh, (size_t) kDsMaxLayers * sizeof(DsCommitSegsDev), cudaHostAllocDefault) == cudaSuccess) {
+            std::memset(sh, 0, (size_t) kDsMaxLayers * sizeof(DsCommitSegsDev));
+            pinned_.push_back(sh);
+            c_segs_h_ = static_cast<DsCommitSegsDev*>(sh);
+        } else {
+            ok = false;
+        }
+    }
     // block chunk scratch
     x_ = f((size_t) CR * E);
     h_ = f((size_t) CR * E);
@@ -133,6 +144,20 @@ bool DsparkBatch::init(const DsparkWeights* w, int max_sessions, int max_rows, i
     return true;
 }
 
+void DsparkBatch::stage_commit(DsparkHook* const* hooks, int n_seg, void* stream) {
+    if (!w_ || df2_ || !c_segs_d_ || !c_segs_h_ || n_seg <= 0) return;
+    const DsparkGeometry& d = w_->geo;
+    for (int l = 0; l < d.n_layers; ++l) {
+        DsCommitSegsDev& dst = c_segs_h_[l];
+        for (int i = 0; i < n_seg; ++i) {
+            dst.fr[i] = hooks[i]->fr_;
+            DsparkHook::put_cache(hooks[i]->cache_[(size_t) l], i, dst.k, dst.v, dst.ks, dst.vs);
+        }
+    }
+    cudaMemcpyAsync(c_segs_d_, c_segs_h_, (size_t) d.n_layers * sizeof(DsCommitSegsDev), cudaMemcpyHostToDevice,
+                    (cudaStream_t) stream);
+}
+
 void DsparkBatch::commit(DsparkHook* const* hooks, int n_seg, const bk::WindowSegs* at_d, const int32_t* pos_d, int rows,
                          void* stream) {
     if (df2_) {
@@ -151,12 +176,12 @@ void DsparkBatch::commit(DsparkHook* const* hooks, int n_seg, const bk::WindowSe
     ma.eps = d.rms_eps;
     DsCommitSegs segs;
     segs.at_d = at_d;
-    for (int i = 0; i < n_seg; ++i) segs.fr[i] = hooks[i]->fr_;
+    segs.dev = c_segs_d_;
     dspark_mix_batch(tap_, (int64_t) tap_rows_ * kE, rows, ma, c_mix_, (int64_t) rows * kE, pos_d, segs, kFrRing, stream);
     for (int l = 0; l < d.n_layers; ++l) {
         const DsparkLayer& L = w_->layer[(size_t) l];
         const int64_t cap = hooks[0]->cache_[(size_t) l].cap;
-        for (int i = 0; i < n_seg; ++i) DsparkHook::put_cache(hooks[i]->cache_[(size_t) l], i, segs.k, segs.v, segs.ks, segs.vs);
+        segs.dev = c_segs_d_ + l;
         bk::native_quantize_q8_1(c_mix_ + (size_t) l * rows * kE, c_act_, kE, rows, stream);
         bk::native_q8_planes_mmvq(L.k_ctx_p, c_act_, c_kb_, kE, kKV, rows, stream);
         bk::native_q8_planes_mmvq(L.v_ctx_p, c_act_, c_vb_, kE, kKV, rows, stream);

@@ -46,7 +46,7 @@ struct Finish {
         int r0, r1;
         span(s, r0, r1);
         const bk::WindowSegs& at = seg_table(a.seg);
-        float* const ring = at.n > 0 ? a.seg.c[s].m_ring : a.ring;
+        float* const ring = at.n > 0 ? seg_cache(a.seg, s).m_ring : a.ring;
         for (int idx = tid; idx < (r1 - r0) * xt::kTicketCh; idx += nt) {
             const int r = r0 + idx / xt::kTicketCh, c = c0 + idx % xt::kTicketCh;
             float acc = 0.f, x0 = 0.f;
@@ -85,7 +85,7 @@ __global__ void __launch_bounds__(256) finish_rows_kernel(Finish f, int n_segs) 
     int r0, r1;
     f.span(s, r0, r1);
     const bk::WindowSegs& at = seg_table(a.seg);
-    float* const ring = at.n > 0 ? a.seg.c[s].m_ring : a.ring;
+    float* const ring = at.n > 0 ? seg_cache(a.seg, s).m_ring : a.ring;
     float tap[kConv];
 #pragma unroll
     for (int j = 0; j < kConv; ++j) tap[j] = a.taps[c * kConv + (kConv - 1 - j)];
@@ -130,7 +130,7 @@ __global__ void __launch_bounds__(256) finish_row_kernel(Finish f) {
     int r0, r1;
     f.span(s, r0, r1);
     const bk::WindowSegs& at = seg_table(a.seg);
-    float* const ring = at.n > 0 ? a.seg.c[s].m_ring : a.ring;
+    float* const ring = at.n > 0 ? seg_cache(a.seg, s).m_ring : a.ring;
     float acc = 0.f, x0 = 0.f;
 #pragma unroll
     for (int j = 0; j < kConv; ++j) {
@@ -172,11 +172,20 @@ xt::Plan plan_of(const ExpertCall& e) {
     p.n_groups = e.n_groups;
     p.dst = e.dst;
     p.tok = e.tok;
+    if (e.tiles && e.n_tiles && e.pairs >= kWidePairs) {
+        p.tiles = static_cast<const xt::TileDesc*>(e.tiles);
+        p.n_tiles = e.n_tiles;
+    }
     return p;
 }
 
 template<int TY, class C>
 void gate_up_one(const ExpertCall& e, cudaStream_t s) {
+    const xt::Plan p = plan_of(e);
+    if (p.tiles && p.n_tiles) {
+        bk::launch_pdl(xt::build_tiles_kernel<C::TT>, dim3(1), dim3(32), 0, s, p,
+                       static_cast<xt::TileDesc*>(e.tiles), e.n_tiles);
+    }
     auto* kern = xt::gate_up_kernel<TY, kWidth, C>;
     static thread_local int set_dev = -1;
     int dev = 0;

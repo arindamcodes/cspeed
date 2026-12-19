@@ -124,8 +124,17 @@ void dspark_split_rnn(const uint16_t* w, uint16_t* w_sp, uint16_t* w_h, uint16_t
 
 /// A segment's cache: fp16 `k` and `v` [cell][kv head][head width], or, with `ks` set, the int8 cache (gqa_attn.hpp
 /// KvInt8: `k` and `v` its codes, `ks` and `vs` its fp16 scales, one per 64 values).
+struct DsCommitSegsDev {
+    float* fr[basalt::kernels::kWindowSegsMax] = {};
+    uint16_t* k[basalt::kernels::kWindowSegsMax] = {};
+    uint16_t* v[basalt::kernels::kWindowSegsMax] = {};
+    uint16_t* ks[basalt::kernels::kWindowSegsMax] = {};
+    uint16_t* vs[basalt::kernels::kWindowSegsMax] = {};
+};
+
 struct DsCommitSegs {
     const basalt::kernels::WindowSegs* at_d = nullptr;
+    const DsCommitSegsDev* dev = nullptr;   ///< stable device-side pointers for slot-agnostic CUDA Graph replay
     float* fr[basalt::kernels::kWindowSegsMax] = {};
     uint16_t* k[basalt::kernels::kWindowSegsMax] = {};
     uint16_t* v[basalt::kernels::kWindowSegsMax] = {};

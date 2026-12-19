@@ -89,7 +89,8 @@ __global__ void __launch_bounds__(kThreads) mix_batch_kernel(const float* tap, i
     __shared__ float red[kThreads / 32];
     const int r = (int) blockIdx.x, j = (int) blockIdx.y;
     const int sk = segs.at_d ? basalt::kernels::seg_of(*segs.at_d, r) : 0;
-    mix_stage(r, j, tap, tap_stride, a, out, out_stride, pos, segs.fr[sk], fr_cap, nullptr, red);
+    float* fr = segs.dev ? segs.dev->fr[sk] : segs.fr[sk];
+    mix_stage(r, j, tap, tap_stride, a, out, out_stride, pos, fr, fr_cap, nullptr, red);
 }
 
 __global__ void __launch_bounds__(kHeadDim) kv_commit_batch_kernel(const float* kb, const float* vb,
@@ -113,8 +114,11 @@ __global__ void __launch_bounds__(kHeadDim) kv_commit_batch_kernel(const float* 
     y = d < half ? y * cs - xs[d + half] * sn : y * cs + xs[d - half] * sn;
     const int sk = segs.at_d ? basalt::kernels::seg_of(*segs.at_d, t) : 0;
     const int64_t cell = cap > 0 ? (int64_t) p % cap : (int64_t) p;
-    store_kv_row(cell * kKvHeads + head, d, y, vb[((int64_t) t * kKvHeads + head) * kHeadDim + d], segs.k[sk], segs.v[sk],
-                 segs.ks[sk], segs.vs[sk]);
+    uint16_t* k_dst = segs.dev ? segs.dev->k[sk] : segs.k[sk];
+    uint16_t* v_dst = segs.dev ? segs.dev->v[sk] : segs.v[sk];
+    uint16_t* ks_dst = segs.dev ? segs.dev->ks[sk] : segs.ks[sk];
+    uint16_t* vs_dst = segs.dev ? segs.dev->vs[sk] : segs.vs[sk];
+    store_kv_row(cell * kKvHeads + head, d, y, vb[((int64_t) t * kKvHeads + head) * kHeadDim + d], k_dst, v_dst, ks_dst, vs_dst);
 }
 
 __global__ void __launch_bounds__(kThreads) block_inputs_batch_kernel(const uint16_t* __restrict__ emb,

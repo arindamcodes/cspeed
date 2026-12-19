@@ -56,9 +56,9 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
     const int rows = (segmented ? at.row0[seg + 1] : total_rows) - row0;
     const int M = rows * kGroup, m0 = tile * BM;
     if (m0 >= M) return;
-    const void* k_ptr = segmented ? a.seg.c[seg].k : a.k_cache;
-    const void* v_ptr = segmented ? a.seg.c[seg].v : a.v_cache;
-    const int32_t* bt = segmented ? a.seg.c[seg].block_table : a.block_table;
+    const void* k_ptr = segmented ? seg_cache(a.seg, seg).k : a.k_cache;
+    const void* v_ptr = segmented ? seg_cache(a.seg, seg).v : a.v_cache;
+    const int32_t* bt = segmented ? seg_cache(a.seg, seg).block_table : a.block_table;
 
     if (tid < BM) {
         const int m = m0 + tid;

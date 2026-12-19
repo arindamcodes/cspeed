@@ -89,6 +89,7 @@ struct Segments {
     const basalt::kernels::WindowSegs* at_d = nullptr;
     int n_segs = 0;
     int max_seg_rows = 0;
+    const SegCaches* c_d = nullptr;   ///< stable device-side SegCaches[n_segs] for slot-agnostic CUDA graphs
     SegCaches c[basalt::kernels::kWindowSegsMax];
 };
 #if defined(__CUDACC__)
@@ -96,6 +97,12 @@ __host__ __device__
 #endif
 inline const basalt::kernels::WindowSegs& seg_table(const Segments& s) {
     return s.at_d ? *s.at_d : s.at;
+}
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline const SegCaches& seg_cache(const Segments& s, int i) {
+    return s.c_d ? s.c_d[i] : s.c[i];
 }
 
 // ---- attention ---------------------------------------------------------------------------------------------------------
@@ -154,8 +161,36 @@ struct AttnArgs {
     Segments seg;                      ///< a batch window's: each segment's caches
     int64_t min_full_keys = 0;          ///< proven lower bound for all rows, or zero; skips the shallow split launch
     const int32_t* block_table = nullptr; ///< paged KV (full visits): logical block -> physical block
-    int32_t shared_prefix_keys = 0;    ///< cascade attention: common paged prefix keys across all batch segments (multiple of 64)
+    int32_t shared_prefix_keys = 0;    ///< single-family cascade: common paged prefix keys across all batch segments (multiple of 64)
     int32_t cascade_splits = 0;        ///< internal: total splits written by cascade prefix+tail for attn_combine_kernel
+    const struct CascadePlan* cascade_plan_d = nullptr; ///< multi-family cascade plan in device memory (slot-agnostic CUDA Graph safe)
+    int32_t cascade_total_tiles = 0;   ///< total BM=64 prefix tiles across all families in cascade_plan_d
+    int32_t cascade_has_independent = 0; ///< 1 if any segment in cascade_plan_d has seg_prefix_keys == 0
+};
+
+constexpr int kMaxCascadeGroups = 8;
+constexpr int kMaxCascadeTiles = 32;   ///< up to 32 BM=64 tiles = 2,048 query heads
+
+/// One shared-prefix family inside a mixed multi-family decode batch.
+struct CascadeGroup {
+    int32_t row_off = 0;               ///< start offset in CascadePlan::row_ids
+    int32_t n_rows = 0;                ///< number of rows belonging to this family
+    int32_t ref_seg = 0;               ///< representative segment index in seg_cache(a.seg, ref_seg)
+    int32_t shared_prefix_keys = 0;    ///< common paged prefix length (multiple of 64, >= 256)
+};
+struct CascadeTileDesc {
+    uint16_t group_id = 0;
+    uint16_t tile_in_group = 0;
+};
+struct CascadePlan {
+    int32_t n_groups = 0;
+    int32_t total_tiles = 0;
+    int32_t has_independent = 0;
+    int32_t pad0 = 0;
+    CascadeGroup groups[kMaxCascadeGroups] = {};
+    CascadeTileDesc tiles[kMaxCascadeTiles] = {};
+    int16_t row_ids[kBatchRows] = {};
+    int32_t seg_prefix_keys[basalt::kernels::kWindowSegsMax] = {};
 };
 
 /// Copy one physical KV block (kKvBlockSize x kKvHeads x row_bytes) from src_block to dst_block in both K and V slabs (CoW).
@@ -415,7 +450,12 @@ struct ExpertCall {
     const void* x = nullptr;                 ///< [rows][kWidth] expert_input rows
     void* h = nullptr;                       ///< scratch, expert_h_bytes
     int32_t* tickets = nullptr;              ///< expert_tickets ints
+    void* tiles = nullptr;                   ///< optional compact TileDesc scratch (expert_tile_bytes)
+    int32_t* n_tiles = nullptr;              ///< device int32 holding active tile count
 };
+constexpr size_t expert_tile_bytes(int pairs, int n_expert) {
+    return (size_t) ((pairs + 7) / 8 + (pairs < n_expert ? pairs : n_expert)) * 12ull;
+}
 void experts_gate_up(const ExpertCall& e, void* stream);
 /// The down and the finish, every pair's expert on the card.
 void experts_down(const ExpertCall& e, const MoeFinish& f, int rows, void* stream);

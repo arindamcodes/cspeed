@@ -307,6 +307,8 @@ public:
     ~DsparkBatch();
     bool init(const DsparkWeights* w, int max_sessions, int max_rows, int tap_rows, float* tap, int64_t context, std::string& err);
     bool on() const { return w_ != nullptr || df2_ != nullptr; }
+    bool is_dflash2() const { return df2_ != nullptr; }
+    void stage_commit(DsparkHook* const* hooks, int n_seg, void* stream);
     void commit(DsparkHook* const* hooks, int n_seg, const basalt::kernels::WindowSegs* at_d, const int32_t* pos_d, int rows,
                 void* stream);
     model::Result draft(DsparkHook* const* hooks, const int32_t* anchors, const int64_t* pos, const int* n, int count,
@@ -326,6 +328,8 @@ private:
     // commit_batch scratch [max_rows]
     float *c_mix_ = nullptr, *c_kb_ = nullptr, *c_vb_ = nullptr;
     void* c_act_ = nullptr;
+    DsCommitSegsDev* c_segs_d_ = nullptr;   ///< [kDsMaxLayers] stable device-side commit cache pointers
+    DsCommitSegsDev* c_segs_h_ = nullptr;   ///< pinned host staging mirror for c_segs_d_
     // block chunk scratch: kChunkSlots * kDsBlock rows, whole blocks of 8 slots or shorter blocks of more
     static constexpr int kChunkSlots = 8;
     static constexpr int kMaxDraftSessions = 16;

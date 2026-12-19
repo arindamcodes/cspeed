@@ -92,12 +92,43 @@ static bool launch_attention_decode(const AttnArgs& a, int rows, int64_t max_key
 
     }
     const bool seg_mode = a.seg.at.n > 0 || a.seg.at_d != nullptr;
-    const bool use_cascade = seg_mode && a.window == 0 && a.shared_prefix_keys >= 256 &&
-                             (a.shared_prefix_keys & 63) == 0 && a.seg.c[0].block_table != nullptr && z >= 2;
+    const bool use_multi_cascade = seg_mode && a.window == 0 && a.cascade_plan_d != nullptr && a.cascade_total_tiles > 0 && z >= 2;
+    const bool use_cascade = !use_multi_cascade && seg_mode && a.window == 0 && a.shared_prefix_keys >= 256 &&
+                             (a.shared_prefix_keys & 63) == 0 && (a.seg.c_d != nullptr || a.seg.c[0].block_table != nullptr) && z >= 2;
     const bool use_mma = !a.int8;
     const int mma_z = a.window > 0 ? kWindowMmaSplits : z;
     AttnArgs combine_a = a;
-    if (use_cascade) {
+    if (use_multi_cascade) {
+        int nseg = 1, max_seg_rows = rows;
+        if (a.seg.at.n > 0) {
+            nseg = a.seg.at.n;
+            max_seg_rows = 1;
+            for (int k = 0; k < nseg; ++k) max_seg_rows = std::max(max_seg_rows, a.seg.at.row0[k + 1] - a.seg.at.row0[k]);
+        } else if (a.seg.at_d != nullptr) {
+            nseg = a.seg.n_segs > 0 ? a.seg.n_segs : std::min(rows, (int) bk::kWindowSegsMax);
+            max_seg_rows = a.seg.max_seg_rows > 0
+                               ? a.seg.max_seg_rows
+                               : (a.seg.n_segs > 0 ? std::min(kDecodeRows, std::max(1, rows - (a.seg.n_segs - 1)))
+                                                   : std::min(rows, kDecodeRows));
+        }
+        static int cascade_sms_m[kOptInDevices] = {};
+        if (!cascade_sms_m[dev]) cudaDeviceGetAttribute(&cascade_sms_m[dev], cudaDevAttrMultiProcessorCount, dev);
+        // Split sizing depends strictly on CUDA-Graph-keyed values (max_keys bucket, nseg, cascade_total_tiles, z)
+        const int tail_splits = (max_keys <= 16384 && nseg >= 8) ? 1 : std::min(4, std::max(1, z / 8));
+        const int target_ctas = cascade_sms_m[dev] * 3;
+        const int opt_splits = std::max(4, (target_ctas + a.cascade_total_tiles * kKvHeads - 1) / (a.cascade_total_tiles * kKvHeads));
+        const int max_prefix_chunks = (int) std::max<int64_t>(1, (max_keys + 63) / 64);
+        const int prefix_splits = std::max(1, std::min(max_prefix_chunks, std::min(z - tail_splits, opt_splits)));
+        combine_a.cascade_splits = prefix_splits + tail_splits;
+        if (a.nvfp4)
+            launch_cascade_multi_typed<CascadeKv::Nvfp4>(a, nseg, max_seg_rows, prefix_splits, tail_splits, z, part_ml, part_acc, s);
+        else if (a.fp8)
+            launch_cascade_multi_typed<CascadeKv::Fp8>(a, nseg, max_seg_rows, prefix_splits, tail_splits, z, part_ml, part_acc, s);
+        else if (a.int8)
+            launch_cascade_multi_typed<CascadeKv::Int8>(a, nseg, max_seg_rows, prefix_splits, tail_splits, z, part_ml, part_acc, s);
+        else
+            launch_cascade_multi_typed<CascadeKv::Fp16>(a, nseg, max_seg_rows, prefix_splits, tail_splits, z, part_ml, part_acc, s);
+    } else if (use_cascade) {
         int nseg = 1, max_seg_rows = rows;
         if (a.seg.at.n > 0) {
             nseg = a.seg.at.n;

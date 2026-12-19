@@ -61,6 +61,9 @@ struct BatchShared {
     static constexpr uint8_t kSeenOnce = 1, kGraphless = 2;
     GraphLru<uint8_t> seen{kSeen};
     bool graph_short_noted = false;
+    uint64_t graph_hits = 0;
+    uint64_t graph_misses = 0;
+    uint64_t graph_captures = 0;
 };
 
 class BatchSession : public ModelSession {
@@ -90,8 +93,14 @@ public:
         for (int i = 0; i < n; ++i)
             if (!ss[(size_t) i]->batch_reserve(reqs[i], err)) return {Status::Refused, who + ": " + err};
         for (int i = 1; i < n; ++i) {
-            core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // one per sync, not the loop
-            if (cudaStreamSynchronize(ss[(size_t) i]->batch_stream()) != cudaSuccess) return {Status::Error, who + ": a session's stream failed"};
+            if (cudaEvent_t ev = ss[(size_t) i]->batch_ready_event()) {
+                if (cudaEventRecord(ev, ss[(size_t) i]->batch_stream()) != cudaSuccess ||
+                    cudaStreamWaitEvent(st, ev, 0) != cudaSuccess)
+                    return {Status::Error, who + ": a session's stream event wait failed"};
+            } else {
+                core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // one per sync, not the loop
+                if (cudaStreamSynchronize(ss[(size_t) i]->batch_stream()) != cudaSuccess) return {Status::Error, who + ": a session's stream failed"};
+            }
         }
         std::vector<int> head((size_t) n, 0);
         for (int i = 0; i < n; ++i) {
@@ -112,8 +121,12 @@ public:
             for (int i = 0; i < n; ++i)
                 key.insert(key.end(), {(uint64_t) (uintptr_t) ss[(size_t) i], (uint64_t) w.segs[(size_t) i].rows, (uint64_t) head[(size_t) i]});
         } else {
-            if (batch_key_sessions())
+            if (batch_key_leader_only()) {
+                key.push_back((uint64_t) (uintptr_t) ss[0]);
+                key.push_back((uint64_t) n);
+            } else if (batch_key_sessions()) {
                 for (int i = 0; i < n; ++i) key.push_back((uint64_t) (uintptr_t) ss[(size_t) i]);
+            }
             key.push_back((uint64_t) w.rows);
         }
         BatchShared& sh = batch_shared();
@@ -126,13 +139,18 @@ public:
                 return {Status::Error, who + ": " + err};
             }
         } else if (core::CapturedGraph* g = sh.graphs.find(key)) {
+            ++sh.graph_hits;
             if (!g->launch(st, err)) return {Status::Error, who + ": " + err};
         } else if (uint8_t* seen = sh.seen.find(key); seen == nullptr) {
+            ++sh.graph_misses;
             sh.seen.insert(std::move(key), uint8_t(BatchShared::kSeenOnce));
             if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
         } else if (*seen == BatchShared::kGraphless || batch_capture_held().load(std::memory_order_relaxed)) {
+            ++sh.graph_misses;
             if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
         } else {
+            ++sh.graph_misses;
+            ++sh.graph_captures;
             // a composition's first window runs as launched, then is captured for the next ones: the graph is built while
             // the card runs the window
             if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
@@ -186,7 +204,8 @@ public:
         }
         end.open = false;
         if (!batch_end(synced) || synced != cudaSuccess)
-            return {Status::Error, who + (synced == cudaSuccess ? ": the window was stopped" : ": the batch window failed")};
+            return {Status::Error, who + (synced == cudaSuccess ? std::string(": the window was stopped")
+                                                                 : (std::string(": the batch window failed (") + cudaGetErrorString(synced) + ")"))};
         for (int i = 0; i < n; ++i) {
             const DecodeRequest& r = reqs[i];
             const int h = head[(size_t) i];
@@ -324,6 +343,10 @@ protected:
     virtual bool batch_key_per_seg() const { return true; }
     /// False when batch_forward's launches do not bake any session pointers (every session address read from device memory).
     virtual bool batch_key_sessions() const { return true; }
+    virtual bool batch_key_leader_only() const { return false; }
+    virtual bool batch_stream_dirty() const { return true; }
+    virtual void batch_stream_clear_dirty() {}
+    virtual cudaEvent_t batch_ready_event() const { return nullptr; }
     /// False while this session holds state its batch path does not cover: the batch's windows run in turn.
     virtual bool batch_ready() const { return true; }
     /// On session i, queued on v.stream: segment i's head rows into its own logits (what row_logprobs, copy_logits and

@@ -37,7 +37,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
     constexpr int kRowBytes = NVFP4 ? kKvNvfp4RowBytes : FP8 ? kHeadDim : INT8 ? kKvInt8RowBytes : kHeadDim * 2;
     constexpr int kLoads = NVFP4 ? kHeadDim / 32 : (FP8 || INT8) ? kHeadDim / 16 : kHeadDim / 8;
     const bk::WindowSegs& at = seg_table(a.seg);
-    const SegCaches& sc = a.seg.c[bk::seg_of(at, r)];   // a batch window's row: its conversation's caches
+    const SegCaches& sc = seg_cache(a.seg, bk::seg_of(at, r));   // a batch window's row: its conversation's caches
     const uint8_t* kbase = static_cast<const uint8_t*>(at.n > 0 ? sc.k : a.k_cache) + (size_t) g * kRowBytes;
     const uint8_t* vbase = static_cast<const uint8_t*>(at.n > 0 ? sc.v : a.v_cache) + (size_t) g * kRowBytes;
     const int32_t* bt = at.n > 0 ? sc.block_table : a.block_table;

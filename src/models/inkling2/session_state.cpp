@@ -32,13 +32,22 @@ bool Session::upload_block_table(std::string& err) {
         err = "inkling2 paged-kv: block table exceeds context capacity";
         return false;
     }
-    std::memcpy(block_table_h_, host_bt_.data(), host_bt_.size() * sizeof(int32_t));
-    const core::OnDevice on(m_.device());
-    if (cudaMemcpyAsync(block_table_d_, block_table_h_, host_bt_.size() * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
-        err = "inkling2 paged-kv: block table upload failed";
-        return false;
+    size_t first_diff = 0;
+    const size_t common = std::min(host_bt_.size(), uploaded_bt_.size());
+    while (first_diff < common && host_bt_[first_diff] == uploaded_bt_[first_diff]) ++first_diff;
+    if (first_diff == host_bt_.size() && host_bt_.size() == uploaded_bt_.size()) return true;
+    if (first_diff < host_bt_.size()) {
+        const size_t n_upload = host_bt_.size() - first_diff;
+        std::memcpy(block_table_h_ + first_diff, host_bt_.data() + first_diff, n_upload * sizeof(int32_t));
+        const core::OnDevice on(m_.device());
+        if (cudaMemcpyAsync(block_table_d_ + first_diff, block_table_h_ + first_diff, n_upload * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+            err = "inkling2 paged-kv: block table upload failed";
+            return false;
+        }
+        stream_dirty_ = true;
     }
+    uploaded_bt_ = host_bt_;
     return true;
 }
 
@@ -55,6 +64,7 @@ bool Session::apply_cow_ops(const std::vector<core::CopyOnWriteOp>& ops, std::st
         err = "inkling2 paged-kv: copy-on-write block copy failed";
         return false;
     }
+    stream_dirty_ = true;
     return true;
 }
 
@@ -211,6 +221,7 @@ bool Session::trim_to(int64_t keep) {
         if (keep <= 0) {
             m_.paged_mgr()->release_sequence(seq_id_);
             host_bt_.clear();
+        uploaded_bt_.clear();
         } else {
             std::vector<int32_t> new_bt;
             m_.paged_mgr()->trim_sequence(seq_id_, keep, new_bt);
@@ -339,6 +350,7 @@ bool Session::restart_positions(int64_t positions, int64_t at) {
     if (m_.paged_kv() && at == 0) {
         m_.paged_mgr()->release_sequence(seq_id_);
         host_bt_.clear();
+        uploaded_bt_.clear();
         hist_.clear();
         backed_ = 0;
     }
@@ -515,7 +527,13 @@ model::Result Session::kv_back(int64_t positions) {
 
 std::string Session::kv_pool_line() const {
     if (m_.paged_kv() && m_.paged_mgr()) {
-        return m_.paged_mgr()->summary_line() + "; slot backs " + std::to_string(backed_) + " positions";
+        const uint64_t gh = sh_ ? sh_->batch.graph_hits : 0, gm = sh_ ? sh_->batch.graph_misses : 0, gc = sh_ ? sh_->batch.graph_captures : 0;
+        const uint64_t gt = gh + gm;
+        char gbuf[128];
+        std::snprintf(gbuf, sizeof gbuf, "; graphs=%llu/%llu (%.1f%% replay, cap=%llu)",
+                      (unsigned long long) gh, (unsigned long long) gt,
+                      gt ? 100.0 * (double) gh / (double) gt : 0.0, (unsigned long long) gc);
+        return m_.paged_mgr()->summary_line() + "; slot backs " + std::to_string(backed_) + " positions" + gbuf;
     }
     char line[200];
     const core::KvPool& p = m_.kv_pool(0).pool;
@@ -683,6 +701,7 @@ model::Result Session::paged_prefix_restore(const int32_t* tokens, int64_t prefi
             return {model::Status::Error, "inkling2 paged-kv: restoring drafter snapshot failed"};
     }
     stale_ = false;
+    stream_dirty_ = true;
     count_backed();
     return {};
 }

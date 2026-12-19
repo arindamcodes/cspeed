@@ -374,9 +374,9 @@ __global__ void __launch_bounds__(kWarps * 32, Registers ? kRegisterResident : 2
     if (batched && seg >= at.n) return;
     const int begin = batched ? at.row0[seg] : 0;
     const int end = batched ? at.row0[seg + 1] : rows;
-    const auto* kc = static_cast<const uint8_t*>(batched ? a.seg.c[seg].k : a.k_cache);
-    const auto* vc = static_cast<const uint8_t*>(batched ? a.seg.c[seg].v : a.v_cache);
-    const int32_t* bt = batched ? a.seg.c[seg].block_table : a.block_table;
+    const auto* kc = static_cast<const uint8_t*>(batched ? seg_cache(a.seg, seg).k : a.k_cache);
+    const auto* vc = static_cast<const uint8_t*>(batched ? seg_cache(a.seg, seg).v : a.v_cache);
+    const int32_t* bt = batched ? seg_cache(a.seg, seg).block_table : a.block_table;
     int primed_tile = -1;
     if constexpr (Narrow && !Direct && !Registers) {
         // Only the already committed, unwrapped prefix is safe to touch before the prepare wait.

@@ -14,7 +14,16 @@ Shared::~Shared() {
         cudaFree(p);
     }
     cudaSetDevice(dev);
+    if (batch.graph_hits + batch.graph_misses > 0) {
+        const uint64_t gt = batch.graph_hits + batch.graph_misses;
+        basalt::log::info("basalt inkling2", "batch cuda graphs: %llu/%llu hits (%.1f%% replay, %llu captures)",
+                          (unsigned long long) batch.graph_hits, (unsigned long long) gt,
+                          100.0 * (double) batch.graph_hits / (double) gt,
+                          (unsigned long long) batch.graph_captures);
+    }
     if (hand) cudaFreeHost(hand);
+    if (seg_c_h) cudaFreeHost(seg_c_h);
+    if (cascade_h) cudaFreeHost(cascade_h);
 }
 
 bool Shared::init(InklingModel& m, cudaStream_t stream, int max_pulls, std::string& err) {
@@ -84,6 +93,8 @@ bool Shared::alloc_scratch(InklingModel& m, Scratch& x, int dev, bool first, std
     x.ex_h_ = alloc(std::max(expert_h_bytes((int) pairs, g.n_ff_exp),
                              bk::native_expert_scratch_bytes(pairs, g.n_ff_exp)));
     x.ex_tk_ = (int32_t*) alloc(expert_tickets() * 4);
+    x.ex_tiles_ = alloc(expert_tile_bytes((int) pairs, g.n_expert));
+    x.ex_ntiles_ = (int32_t*) alloc(4);
     if (ok && cudaMemset(x.ex_tk_, 0, expert_tickets() * 4) != cudaSuccess) ok = false;
     x.ex_rows_ = f(pairs * E);
     x.nrm1_ = f((int64_t) g.visits.size() * Scratch::kGuessRows * E);
@@ -98,6 +109,13 @@ bool Shared::alloc_scratch(InklingModel& m, Scratch& x, int dev, bool first, std
     x.tok_d_ = x.io_d_;
     x.pos_d_ = x.io_d_ + R;
     x.at_d_ = reinterpret_cast<const bk::WindowSegs*>(x.io_d_ + 2 * R);
+    x.seg_c_d_ = (SegCaches*) alloc(g.visits.size() * (size_t) bk::kWindowSegsMax * sizeof(SegCaches));
+    x.cascade_d_ = (CascadePlan*) alloc(sizeof(CascadePlan));
+    if (first && ok) {
+        if (cudaHostAlloc((void**) &seg_c_h, g.visits.size() * (size_t) bk::kWindowSegsMax * sizeof(SegCaches), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc((void**) &cascade_h, sizeof(CascadePlan), cudaHostAllocDefault) != cudaSuccess)
+            ok = false;
+    }
     if (first && m.dspark()) tap = (float*) alloc(dspark_tap_bytes(max_rows));   // DSPARK HOOK (prompt tap lives in Prompt::Bufs loan arena)
     if (!ok) {
         cudaGetLastError();
@@ -157,6 +175,7 @@ Session::~Session() {
     if (ra_st_) cudaStreamDestroy(ra_st_);
     if (pf_st_) cudaStreamDestroy(pf_st_);
     if (fl_st_) cudaStreamDestroy(fl_st_);
+    if (ready_ev_) cudaEventDestroy(ready_ev_);
     if (stream_) cudaStreamDestroy(stream_);
     if (d_hist_) {
         cudaFree(d_hist_);
@@ -364,12 +383,14 @@ bool Session::init(std::string& err) {
     if (ok) cudaMemsetAsync(ex_tally_, 0, (size_t) expert_pairs() * 4, stream_);
     if (ok && heat_tally_) cudaMemsetAsync(heat_tally_, 0, (size_t) expert_pairs() * 4, stream_);
     if (ok) cudaMemsetAsync(rec_n_, 0, (size_t) g_.visits.size() * 4, stream_);
+    if (ok && cudaEventCreateWithFlags(&ready_ev_, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    stream_dirty_ = false;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
         err = "the session stream failed during initialization";
         return false;
     }
     if (!dspark_.init(m_.dspark(), g_, m_.context(), call_rows, sh_->tap, m_.flags().diag_dump,   // DSPARK HOOKS
-                      m_.cache_int8(), err))
+                      m_.dspark_kv_int8(), err))
         return false;
     count_backed();
     if (heat_tally_) sh_->heat_sessions.push_back(this);

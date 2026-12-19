@@ -171,18 +171,71 @@ __device__ __forceinline__ float swiglu(const NativeExpertLayout& L, float g, fl
 
 /// The call's plan (one group an expert on the card, its entries in row order): ptr[g] the blob, start[g]..start[g + 1]
 /// its entries, dst[e] the output row of entry e (row * k + slot), tok[e] its row.
+struct TileDesc {
+    int32_t g;
+    int32_t e0;
+    int32_t cnt;
+};
+
 struct Plan {
     const unsigned long long* ptr = nullptr;
     const int32_t* start = nullptr;
     const int32_t* n_groups = nullptr;
     const int32_t* dst = nullptr;
     const int32_t* tok = nullptr;
+    const TileDesc* tiles = nullptr;   ///< optional precomputed compact tile descriptors (O(1) lookup)
+    const int32_t* n_tiles = nullptr;  ///< number of active tiles in `tiles`
 };
+
+/// Build compact TileDesc[0..*out_n_tiles) once after routing so gate_up and down avoid scanning ng experts per CTA.
+template<int TT>
+__global__ void __launch_bounds__(32) build_tiles_kernel(Plan P, TileDesc* __restrict__ out_tiles,
+                                                         int32_t* __restrict__ out_n_tiles) {
+    pdl_wait();
+    const int lane = threadIdx.x;
+    const int ng = *P.n_groups;
+    int total = 0;
+    for (int g0 = 0; g0 < ng; g0 += 32) {
+        const int gi = g0 + lane;
+        const int e0 = gi < ng ? P.start[gi] : 0;
+        const int cnt = gi < ng ? P.start[gi + 1] - e0 : 0;
+        const int nt = (cnt + TT - 1) / TT;
+        int inc = nt;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int v = __shfl_up_sync(0xffffffffu, inc, o);
+            if (lane >= o) inc += v;
+        }
+        const int ex = total + inc - nt;
+        if (gi < ng) {
+            for (int u = 0; u < nt; ++u) {
+                out_tiles[ex + u] = {gi, e0 + u * TT, min(TT, cnt - u * TT)};
+            }
+        }
+        total += __shfl_sync(0xffffffffu, inc, 31);
+    }
+    if (lane == 0) *out_n_tiles = total;
+    pdl_launch_dependents();
+}
 
 /// Work item `item` of a grid of tiles x nblk: its group, first entry and entries (group -1: past the call's tiles).
 template<int TT>
 __device__ __forceinline__ void find_tile(const Plan& P, int tile, int* s_t) {
     const int lane = threadIdx.x & 31;
+    if (P.tiles != nullptr) {
+        if (lane == 0) {
+            if (tile < *P.n_tiles) {
+                const TileDesc td = P.tiles[tile];
+                s_t[0] = td.g;
+                s_t[1] = td.e0;
+                s_t[2] = td.cnt;
+            } else {
+                s_t[0] = -1;
+            }
+        }
+        __syncwarp();
+        return;
+    }
     if (lane == 0) s_t[0] = -1;
     __syncwarp();
     const int ng = *P.n_groups;

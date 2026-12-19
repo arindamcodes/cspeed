@@ -111,6 +111,8 @@ struct Scratch {
     int32_t *ex_start_ = nullptr, *ex_ng_ = nullptr, *ex_dst_ = nullptr, *ex_tok_ = nullptr;
     void* ex_h_ = nullptr;                   // the down's input rows
     int32_t* ex_tk_ = nullptr;               // the experts' finish tickets
+    void* ex_tiles_ = nullptr;               // compact GPU expert tile descriptors
+    int32_t* ex_ntiles_ = nullptr;           // active expert tile count
     float* ex_rows_ = nullptr;
     float* nrm1_ = nullptr;                     // [visit][kGuessRows][E] a guessed window's MLP inputs, a visit each
     int32_t* gs_ids_ = nullptr;                 // [visit][kGuessExperts] the guessed experts
@@ -121,6 +123,8 @@ struct Scratch {
     float* blog_ = nullptr;                     // a batch window's logits, every row, before each session takes its own
     int32_t *io_d_ = nullptr, *tok_d_ = nullptr, *pos_d_ = nullptr;   // a call's tokens, positions, and segment table
     const bk::WindowSegs* at_d_ = nullptr;
+    SegCaches* seg_c_d_ = nullptr;              // [visits][kWindowSegsMax] stable device SegCaches for slot-agnostic graphs
+    CascadePlan* cascade_d_ = nullptr;          // multi-family CascadePlan in device memory
     static constexpr int kGuessExperts = 8;     // the experts a window's guess requests a visit (rows x kGuessExperts / rows)
     static constexpr int kGuessRows = 2;        // the widest window guessed (wider ones keep the read-ahead)
 };
@@ -141,6 +145,11 @@ struct Shared {
     model::BatchShared batch;
     std::vector<Session*> heat_sessions;    // with copies: the sessions whose kept rows rank them (a batch counts on its leader)
     int64_t kept_since_rebalance = 0;       // rows the slots' windows kept since the copies were last rebalanced (decode_kept)
+    SegCaches* seg_c_h = nullptr;               // pinned host staging mirror for seg_c_d_ [visits][kWindowSegsMax]
+    CascadePlan* cascade_h = nullptr;           // pinned host staging mirror for cascade_d_
+    std::vector<const void*> last_seg_ss;       // cached session list already resident in seg_c_d_
+    CascadePlan last_cascade{};                 // cached CascadePlan already resident in cascade_d_
+    bool last_cascade_valid = false;
     std::vector<std::pair<int, void*>> bufs;   // (device, allocation)
     // session.cpp
     ~Shared();
@@ -199,6 +208,10 @@ protected:
     cudaStream_t batch_stream() const override { return stream_; }
     bool batch_ready() const override { return !m_.wedged(); }
     bool batch_key_per_seg() const override { return false; }
+    bool batch_key_leader_only() const override { return !dspark_.on() || (sh_ && sh_->ds_batch && sh_->ds_batch->on() && !sh_->ds_batch->is_dflash2()); }
+    bool batch_stream_dirty() const override { return stream_dirty_; }
+    void batch_stream_clear_dirty() override { stream_dirty_ = false; }
+    cudaEvent_t batch_ready_event() const override { return ready_ev_; }
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
     bool batch_end(std::optional<cudaError_t> synced) override;
@@ -471,7 +484,13 @@ private:
     int32_t* block_table_h_ = nullptr;
     int32_t block_table_cap_ = 0;
     std::vector<int32_t> host_bt_;
-    int32_t shared_prefix_keys_ = 0;   // cascade attention: common paged prefix across batch segments
+    std::vector<int32_t> uploaded_bt_;           // incremental block-table upload tracking
+    cudaEvent_t ready_ev_ = nullptr;             // event for non-blocking cross-session stream ordering
+    bool stream_dirty_ = true;                   // true if this session queued work on stream_ since last batch
+    int32_t shared_prefix_keys_ = 0;             // single-family cascade fallback
+    int32_t cascade_total_tiles_ = 0;            // multi-family cascade tiles active for current batch
+    int32_t cascade_has_independent_ = 0;        // 1 if any segment in current batch has no shared family
+    int32_t batch_max_seg_rows_ = 1;             // max rows per segment in current batch
     bool upload_block_table(std::string& err);
     bool apply_cow_ops(const std::vector<core::CopyOnWriteOp>& ops, std::string& err);
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;

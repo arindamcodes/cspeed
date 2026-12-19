@@ -570,6 +570,192 @@ void test_cascade_parity(const char* name, bool fp8, bool int8, bool nvfp4) {
     }
 }
 
+
+void test_multifamily_cascade_parity(const char* name, bool fp8, bool int8, bool nvfp4) {
+    // Exact Page-4 Audit Workload: 3 distinct shared-prefix families + 1 independent user in ONE batch
+    // Family A: 7 segments sharing 1280 tokens (non-contiguous block IDs)
+    // Family B: 4 segments sharing 640 tokens
+    // Family C: 4 segments sharing 1536 tokens
+    // Independent: 1 segment with 0 shared prefix and 960 private tokens
+    // Uses device-side SegCaches (seg.c_d) + device-side CascadePlan (cascade_plan_d) just like slot-agnostic CUDA graphs!
+    const int row_bytes = kv_cache_row_bytes(fp8, int8, nvfp4);
+    const size_t cell_bytes = (size_t) kKvHeads * row_bytes;
+    const int nseg = 16;
+    const int rows_per_seg = 2; // 32 rows -> 96 query heads across mixed families!
+    const int total_rows = nseg * rows_per_seg;
+
+    const int fam_pref[16] = {
+        1280, 1280, 1280, 1280, 1280, 1280, 1280,   // Family A (7 segs)
+         640,  640,  640,  640,                      // Family B (4 segs)
+        1536, 1536, 1536, 1536,                      // Family C (4 segs)
+           0                                         // Independent (1 seg)
+    };
+    const int fam_id[16] = {0,0,0,0,0,0,0, 1,1,1,1, 2,2,2,2, -1};
+    const int fam_blks[3] = {1280 / kKvBlockSize, 640 / kKvBlockSize, 1536 / kKvBlockSize};
+
+    std::mt19937 rng(9876 + (fp8 ? 1 : 0) + (int8 ? 2 : 0) + (nvfp4 ? 4 : 0));
+    std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+
+    int fam_base_blk[3];
+    int next_blk = 0;
+    for (int f = 0; f < 3; ++f) {
+        fam_base_blk[f] = next_blk;
+        next_blk += fam_blks[f];
+    }
+
+    std::vector<int> seg_total(nseg);
+    std::vector<std::vector<int32_t>> h_bt(nseg);
+    int max_seq = 0;
+    for (int s = 0; s < nseg; ++s) {
+        const int tail = (fam_id[s] < 0) ? 960 : (53 + (s * 41) % 260);
+        seg_total[s] = fam_pref[s] + tail;
+        max_seq = std::max(max_seq, seg_total[s]);
+        const int nblks = (seg_total[s] + kKvBlockSize - 1) / kKvBlockSize;
+        h_bt[s].resize((size_t) nblks);
+        const int pblks = fam_pref[s] / kKvBlockSize;
+        for (int b = 0; b < pblks; ++b)
+            h_bt[s][(size_t) b] = fam_base_blk[fam_id[s]] + (pblks - 1 - b);
+        for (int b = pblks; b < nblks; ++b)
+            h_bt[s][(size_t) b] = next_blk++;
+    }
+    const int phys_blks = next_blk;
+    const size_t pool_bytes = (size_t) phys_blks * kKvBlockSize * cell_bytes;
+
+    std::vector<uint8_t> hk(pool_bytes, 0), hv(pool_bytes, 0);
+    for (int cell = 0; cell < phys_blks * kKvBlockSize; ++cell) {
+        for (int h = 0; h < kKvHeads; ++h) {
+            uint8_t* rk = hk.data() + ((size_t) cell * kKvHeads + h) * row_bytes;
+            uint8_t* rv = hv.data() + ((size_t) cell * kKvHeads + h) * row_bytes;
+            if (nvfp4) {
+                for (int b = 0; b < kHeadDim / 2; ++b) {
+                    rk[b] = (uint8_t) ((rng() & 0x77u) | ((rng() & 1u) << 3) | ((rng() & 1u) << 7));
+                    rv[b] = (uint8_t) ((rng() & 0x77u) | ((rng() & 1u) << 3) | ((rng() & 1u) << 7));
+                }
+                for (int g = 0; g < kHeadDim / 16; ++g) { rk[kHeadDim / 2 + g] = 0x30u; rv[kHeadDim / 2 + g] = 0x30u; }
+            } else if (int8) {
+                for (int d = 0; d < kHeadDim; ++d) {
+                    ((int8_t*) rk)[d] = (int8_t) ((int) (rng() % 121) - 60);
+                    ((int8_t*) rv)[d] = (int8_t) ((int) (rng() % 121) - 60);
+                }
+                ((uint16_t*) (rk + kHeadDim))[0] = 0x2400u; ((uint16_t*) (rk + kHeadDim))[1] = 0x2400u;
+                ((uint16_t*) (rv + kHeadDim))[0] = 0x2400u; ((uint16_t*) (rv + kHeadDim))[1] = 0x2400u;
+            } else if (fp8) {
+                for (int d = 0; d < kHeadDim; ++d) {
+                    rk[d] = (uint8_t) ((0x20u + (rng() % 24)) | ((rng() & 1u) << 7));
+                    rv[d] = (uint8_t) ((0x20u + (rng() % 24)) | ((rng() & 1u) << 7));
+                }
+            } else {
+                for (int d = 0; d < kHeadDim; ++d) {
+                    uint16_t exp = (uint16_t) ((11 + (rng() % 4)) << 10);
+                    ((uint16_t*) rk)[d] = ((uint16_t) ((rng() & 1u) << 15)) | exp | (uint16_t) (rng() & 0x3ffu);
+                    ((uint16_t*) rv)[d] = ((uint16_t) ((rng() & 1u) << 15)) | exp | (uint16_t) (rng() & 0x3ffu);
+                }
+            }
+        }
+    }
+
+    void* d_k = dalloc<uint8_t>(pool_bytes);
+    void* d_v = dalloc<uint8_t>(pool_bytes);
+    ck(cudaMemcpy(d_k, hk.data(), pool_bytes, cudaMemcpyHostToDevice), "mfk");
+    ck(cudaMemcpy(d_v, hv.data(), pool_bytes, cudaMemcpyHostToDevice), "mfv");
+
+    std::vector<int32_t*> d_bt(nseg);
+    std::vector<SegCaches> h_sc(nseg);
+    for (int s = 0; s < nseg; ++s) {
+        d_bt[s] = dalloc<int32_t>(h_bt[s].size());
+        h2d(d_bt[s], h_bt[s]);
+        h_sc[s] = {d_k, d_v, nullptr, nullptr, nullptr, nullptr, d_bt[s]};
+    }
+    SegCaches* d_sc = dalloc<SegCaches>(nseg);
+    ck(cudaMemcpy(d_sc, h_sc.data(), (size_t) nseg * sizeof(SegCaches), cudaMemcpyHostToDevice), "mfsc");
+
+    std::vector<float> hq((size_t) total_rows * kHeads * kHeadDim);
+    std::vector<float> hr((size_t) total_rows * kHeads * kRel);
+    std::vector<float> hsink((size_t) total_rows * kHeads);
+    std::vector<float> hrel((size_t) kRel * kExtent);
+    for (float& x : hq) x = dist(rng);
+    for (float& x : hr) x = dist(rng);
+    for (float& x : hsink) x = dist(rng);
+    for (float& x : hrel) x = dist(rng) * 0.2f;
+
+    std::vector<int32_t> hpos((size_t) total_rows);
+    for (int s = 0; s < nseg; ++s) {
+        const int base_pos = seg_total[s] - rows_per_seg;
+        for (int r = 0; r < rows_per_seg; ++r) hpos[(size_t) (s * rows_per_seg + r)] = base_pos + r;
+    }
+
+    float* d_q = dalloc<float>(hq.size()); h2d(d_q, hq);
+    float* d_r = dalloc<float>(hr.size()); h2d(d_r, hr);
+    float* d_sink = dalloc<float>(hsink.size()); h2d(d_sink, hsink);
+    float* d_rel = dalloc<float>(hrel.size()); h2d(d_rel, hrel);
+    int32_t* d_pos = dalloc<int32_t>(hpos.size()); h2d(d_pos, hpos);
+    float* d_out_ref = dalloc<float>((size_t) total_rows * kHeads * kHeadDim);
+    float* d_out_mf = dalloc<float>((size_t) total_rows * kHeads * kHeadDim);
+    void* d_scr = dalloc<uint8_t>(attention_decode_scratch(total_rows, max_seq));
+
+    // Build Multi-Family CascadePlan for (7 + 4 + 4 + 1)
+    CascadePlan hplan{};
+    int cursor = 0;
+    const int grp_segs[3][2] = {{0, 7}, {7, 11}, {11, 15}};
+    const int grp_spk[3] = {1280, 640, 1536};
+    for (int g = 0; g < 3; ++g) {
+        const int s0 = grp_segs[g][0], s1 = grp_segs[g][1];
+        const int nrows = (s1 - s0) * rows_per_seg;
+        const int gtiles = (nrows * (kHeads / kKvHeads) + 63) / 64;
+        hplan.groups[g] = {cursor, nrows, s0, grp_spk[g]};
+        for (int s = s0; s < s1; ++s) {
+            hplan.seg_prefix_keys[s] = grp_spk[g];
+            for (int r = 0; r < rows_per_seg; ++r) hplan.row_ids[cursor++] = (int16_t) (s * rows_per_seg + r);
+        }
+        for (int t = 0; t < gtiles; ++t) hplan.tiles[hplan.total_tiles++] = {(uint16_t) g, (uint16_t) t};
+    }
+    hplan.n_groups = 3;
+    hplan.seg_prefix_keys[15] = 0;
+    hplan.has_independent = 1;
+    CascadePlan* d_plan = dalloc<CascadePlan>(1);
+    ck(cudaMemcpy(d_plan, &hplan, sizeof(CascadePlan), cudaMemcpyHostToDevice), "mfplan");
+
+    AttnArgs a{};
+    a.q = d_q; a.r = d_r; a.sink = d_sink; a.rel_table = d_rel; a.pos = d_pos;
+    a.cap = (int64_t) phys_blks * kKvBlockSize;
+    a.fp8 = fp8; a.int8 = int8; a.nvfp4 = nvfp4; a.window = 0;
+    a.scale = 1.0f / std::sqrt((float) kHeadDim);
+    a.seg.at.n = nseg; a.seg.n_segs = nseg; a.seg.max_seg_rows = rows_per_seg;
+    a.seg.c_d = d_sc; // exercise slot-agnostic device-side SegCaches!
+    for (int s = 0; s <= nseg; ++s) a.seg.at.row0[s] = s * rows_per_seg;
+
+    // 1. Reference (non-Cascade via seg.c_d)
+    attention_decode(a, total_rows, max_seq, d_scr, d_out_ref, nullptr);
+    ck(cudaDeviceSynchronize(), "mf ref sync");
+
+    // 2. Multi-Family Cascade (3 families + 1 independent in ONE batch!)
+    a.cascade_plan_d = d_plan;
+    a.cascade_total_tiles = hplan.total_tiles;
+    a.cascade_has_independent = hplan.has_independent;
+    attention_decode(a, total_rows, max_seq, d_scr, d_out_mf, nullptr);
+    ck(cudaDeviceSynchronize(), "mf cas sync");
+
+    auto ref = d2h(d_out_ref, (size_t) total_rows * kHeads * kHeadDim);
+    auto got = d2h(d_out_mf, (size_t) total_rows * kHeads * kHeadDim);
+    float max_diff = 0.f;
+    int nan_cnt = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (std::isnan(got[i]) || std::isinf(got[i])) ++nan_cnt;
+        else max_diff = std::max(max_diff, std::fabs(got[i] - ref[i]));
+    }
+    const float tol = int8 ? 2e-3f : 5e-4f;
+    if (nan_cnt > 0 || max_diff > tol) {
+        std::fprintf(stderr, "MULTIFAMILY CASCADE FAIL %s: nan=%d max_diff=%.6g tol=%.6g\n", name, nan_cnt, max_diff, tol);
+        std::exit(1);
+    }
+    std::printf("[PASS] Multi-Family Cascade (7+4+4+1) %s via seg.c_d: max_diff=%.2e (tol=%.1e)\n", name, max_diff, tol);
+
+    for (int32_t* p : d_bt) cudaFree(p);
+    cudaFree(d_sc); cudaFree(d_plan); cudaFree(d_k); cudaFree(d_v);
+    cudaFree(d_q); cudaFree(d_r); cudaFree(d_sink); cudaFree(d_rel);
+    cudaFree(d_pos); cudaFree(d_out_ref); cudaFree(d_out_mf); cudaFree(d_scr);
+}
+
 }  // namespace
 
 int main() {
@@ -582,6 +768,10 @@ int main() {
     test_cascade_parity("FP8", true, false, false);
     test_cascade_parity("INT8", false, true, false);
     test_cascade_parity("NVFP4", false, false, true);
+        test_multifamily_cascade_parity("FP16", false, false, false);
+    test_multifamily_cascade_parity("FP8", true, false, false);
+    test_multifamily_cascade_parity("INT8", false, true, false);
+    test_multifamily_cascade_parity("NVFP4", false, false, true);
     std::printf("ALL inkling2_paged_kv_parity GPU TESTS PASSED\n");
     return 0;
 }
