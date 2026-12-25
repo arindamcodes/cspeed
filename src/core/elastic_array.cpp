@@ -72,14 +72,17 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t limit_bytes
     trim(0);
     if (unusable_ || backed_ != 0) return 0;
     uint64_t shared_end = 0;
+    uint64_t src_ro_begin = UINT64_MAX, src_ro_end = 0;
     for (Extent& se : src.extents_) {
         if (se.off != shared_end) break;
         if (se.off + se.bytes > limit_bytes || se.off + se.bytes > reserved_) break;
+        if (!vmm::map_handle_raw(base_ + se.off, se.bytes, se.handle)) {
+            err = "VMM map_handle_raw failed on shared prefix extent";
+            break;
+        }
         if (!se.shared) {
-            if (!vmm::set_access(src.base_ + se.off, se.bytes, /*writable=*/false)) {
-                err = "VMM set_access(RO) failed on source prefix extent";
-                break;
-            }
+            if (src_ro_begin == UINT64_MAX) src_ro_begin = se.off;
+            src_ro_end = se.off + se.bytes;
             auto sh = std::make_shared<SharedHandle>();
             sh->handle = se.handle;
             sh->reservoir = src.reservoir_;
@@ -87,12 +90,20 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t limit_bytes
             se.shared = std::move(sh);
             if (se.off + se.bytes > src.shared_bytes_) src.shared_bytes_ = se.off + se.bytes;
         }
-        if (!vmm::map_handle_ro(base_ + se.off, se.bytes, se.handle)) {
-            err = "VMM map_handle_ro failed on shared prefix extent";
-            break;
-        }
         extents_.push_back(Extent{se.off, se.bytes, se.handle, se.shared, /*is_alias=*/true});
         shared_end = se.off + se.bytes;
+    }
+    if (src_ro_begin < src_ro_end && !vmm::set_access(src.base_ + src_ro_begin, src_ro_end - src_ro_begin, /*writable=*/false)) {
+        err = "VMM batched set_access(RO) failed on source prefix";
+    }
+    if (shared_end > 0 && !vmm::set_access(base_, shared_end, /*writable=*/false)) {
+        err = "VMM batched set_access(RO) failed on shared prefix";
+        for (Extent& e : extents_) {
+            (void) vmm::unmap_only(base_ + e.off, e.bytes);
+            e.shared.reset();
+        }
+        extents_.clear();
+        shared_end = 0;
     }
     backed_ = shared_end;
     shared_bytes_ = shared_end;
@@ -290,7 +301,7 @@ bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err
             err = out_of_memory_ ? "out of device memory for the array" : "the array's new backing could not be created";
             return false;
         }
-        if (!vmm::map_handle(base_ + start + i * gran_, gran_, h)) {
+        if (!vmm::map_handle_raw(base_ + start + i * gran_, gran_, h)) {
             res.give(h);
             undo();
             unusable_ = true;   // a failed map may leave the range in an unknown state
@@ -298,6 +309,12 @@ bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err
             return false;
         }
         extents_.push_back(Extent{start + i * gran_, gran_, h, {}, false});
+    }
+    if (n > 0 && !vmm::set_access(base_ + start, n, /*writable=*/true)) {
+        undo();
+        unusable_ = true;
+        err = "the array's new backing could not be made writable";
+        return false;
     }
     bool idle = false;
     if (!clear_extent(base_ + start, n, idle, (cudaStream_t) stream)) {

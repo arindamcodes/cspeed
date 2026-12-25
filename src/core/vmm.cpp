@@ -262,6 +262,12 @@ unsigned long long create(uint64_t bytes, bool* out_of_memory) {
     return r == CUDA_SUCCESS ? (unsigned long long) h : 0;
 }
 
+bool map_handle_raw(uint8_t* va, uint64_t bytes, unsigned long long handle) {
+    const Fns& v = fns();
+    if (!v.ok || handle == 0) return false;
+    return v.map(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes, 0, (CUmemGenericAllocationHandle) handle, 0) == CUDA_SUCCESS;
+}
+
 bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     const Fns& v = fns();
     if (!v.ok || handle == 0) return false;

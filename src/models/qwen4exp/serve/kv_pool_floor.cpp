@@ -90,13 +90,30 @@ bool Engine::hold_pool_floor(std::string& e) {
         have.push_back(out);
         rooms.push_back(room);
     }
-    e = basalt::core::kv_floor_refusal(o.kv_floor, cards);
+    int64_t target_floor = o.kv_floor;
+    if (target_floor == basalt::core::kKvFloorAuto) {
+        // Auto-size like Inkling2's paged KV pool: preallocate all free VRAM beside the 100%-resident expert cache,
+        // keeping 4 GiB of headroom above reserve+pool_headroom so prefill scratch never borrows expert cache slots.
+        constexpr int64_t kAutoPrefillSlack = 4ll << 30;
+        int64_t fit = INT64_MAX;
+        for (size_t k = 0; k < cards.size(); ++k) {
+            const int64_t spare = rooms[k] > kAutoPrefillSlack ? rooms[k] - kAutoPrefillSlack : 0;
+            const uint64_t beside_experts = have[k] + (uint64_t) spare;
+            fit = std::min(fit, cards[k].plan.fit(beside_experts));
+        }
+        if (fit <= 0) {
+            basalt::log::info("basalt kv", "--kv-pool auto: no spare VRAM beside the expert cache; staying elastic");
+            return true;
+        }
+        target_floor = fit;
+    }
+    e = basalt::core::kv_floor_refusal(target_floor, cards);
     if (!e.empty()) return false;
     for (int k = 0; k <= (int) stages.size(); ++k) {
         const KvSide sd = kv_side(k);
         const basalt::core::OnDevice on(sd.dev);
         const basalt::core::KvFloorCard& card = cards[(size_t) k];
-        const uint64_t bytes = card.plan.bytes(o.kv_floor);
+        const uint64_t bytes = card.plan.bytes(target_floor);
         const int64_t lack = bytes > have[(size_t) k] ? (int64_t) (bytes - have[(size_t) k]) : 0, room = rooms[(size_t) k];
         const int64_t slots = sd.cache->slots();
         // the pages the free memory does not cover come off the cache's tail (the room counted it, so there is a cut)
@@ -112,7 +129,7 @@ bool Engine::hold_pool_floor(std::string& e) {
         if (sd.cache->slots() == slots)
             basalt::log::info("basalt kv", "%sthe KV floor's %.0f MiB fit the room beside the expert cache: the placement is as "
                                  "without it", basalt::core::card_prefix(card.label).c_str(), (double) bytes / 1048576.0);
-        if (!basalt::core::hold_kv_floor(*kv_pools[(size_t) k], o.kv_floor, {card.label, card.plan}, card.room, e)) return false;
+        if (!basalt::core::hold_kv_floor(*kv_pools[(size_t) k], target_floor, {card.label, card.plan}, card.room, e)) return false;
     }
     return true;
 }

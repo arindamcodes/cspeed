@@ -56,6 +56,8 @@ bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle);
 /// `map_handle` can put under several ranges at once, so they share its bytes.  `release` drops the caller's reference;
 /// the memory is freed once every mapping of it is gone too.
 unsigned long long create(uint64_t bytes, bool* out_of_memory = nullptr);
+/// Maps the first `bytes` of `handle` at `va` without setting device access yet (caller batches `set_access`).
+bool map_handle_raw(uint8_t* va, uint64_t bytes, unsigned long long handle);
 /// Maps the first `bytes` of `handle` at `va`, readable and writable by the current device.
 bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle);
 /// Maps the first `bytes` of `handle` at `va`, read-only by the current device (for zero-copy prefix sharing).

@@ -33,17 +33,6 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 PORT="${PORT:-8000}"
 HOST="${HOST:-127.0.0.1}"
-MODEL_ALIAS="${MODEL_ALIAS:-cogitx-slm-moe}"
-KV_FORMAT="${KV_FORMAT:-fp8}"
-MAX_CONTEXT="${MAX_CONTEXT:-131072}"
-MAX_RUNNING="${MAX_RUNNING:-16}"
-MAX_QUEUE="${MAX_QUEUE:-64}"
-PAGED_KV="${PAGED_KV:-true}"
-PAGED_KV_EVICTION="${PAGED_KV_EVICTION:-lru}"
-PAGED_KV_BLOCKS="${PAGED_KV_BLOCKS:-0}"
-PAGED_KV_SNAPSHOT_MIB="${PAGED_KV_SNAPSHOT_MIB:-0}"
-REASONING_EFFORT="${REASONING_EFFORT:-none}"
-ANSWER_ROOM="${ANSWER_ROOM:-}"
 GPU_INDEX="${GPU_INDEX:-0}"
 VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-2048}"
 RAM_RESERVE_MIB="${RAM_RESERVE_MIB:-2048}"
@@ -52,7 +41,9 @@ BASALT_BIN="${BASALT_BIN:-${REPO_ROOT}/bin/basalt}"
 CONFIG_OUT="${CONFIG_OUT:-/tmp/basalt-paged-kv-${PORT}.json}"
 
 if [[ -z "${MODEL_PATH:-}" ]]; then
-    if [[ -f "${REPO_ROOT}/models/Inkling-2-Mini-NVFP4-MX8.basalt" ]]; then
+    if [[ "${MODEL_FAMILY:-}" == "qwen4" ]] || [[ -f "${REPO_ROOT}/models/Qwen4-35B-A3B-NVFP4.basalt" && ! -f "${REPO_ROOT}/models/Inkling-2-Mini-NVFP4-MX8.basalt" ]]; then
+        MODEL_PATH="${REPO_ROOT}/models/Qwen4-35B-A3B-NVFP4.basalt"
+    elif [[ -f "${REPO_ROOT}/models/Inkling-2-Mini-NVFP4-MX8.basalt" ]]; then
         MODEL_PATH="${REPO_ROOT}/models/Inkling-2-Mini-NVFP4-MX8.basalt"
     elif [[ -f "${HOME}/models/basalt/Inkling-2-Mini-NVFP4-MX8.basalt" ]]; then
         MODEL_PATH="${HOME}/models/basalt/Inkling-2-Mini-NVFP4-MX8.basalt"
@@ -60,6 +51,48 @@ if [[ -z "${MODEL_PATH:-}" ]]; then
         MODEL_PATH="${REPO_ROOT}/models/Inkling-2-Mini-NVFP4-MX8.basalt"
     fi
 fi
+
+# Auto-detect model family from MODEL_PATH unless explicitly overridden via MODEL_FAMILY=inkling2|qwen4
+if [[ -z "${MODEL_FAMILY:-}" ]]; then
+    if [[ "${MODEL_PATH,,}" == *"qwen4"* ]]; then
+        MODEL_FAMILY="qwen4"
+    else
+        MODEL_FAMILY="inkling2"
+    fi
+fi
+
+if [[ "${MODEL_FAMILY}" == "qwen4" ]]; then
+    MODEL_ALIAS="${MODEL_ALIAS:-qwen4-35b-a3b}"
+    KV_FORMAT="${KV_FORMAT:-nvfp4}"
+    MAX_CONTEXT="${MAX_CONTEXT:-262144}"
+    MAX_RUNNING="${MAX_RUNNING:-64}"
+    MAX_QUEUE="${MAX_QUEUE:-256}"
+    KV_POOL="${KV_POOL:-auto}"
+    DRAFTER="${DRAFTER:-dflash2}"
+    PLE_IO="${PLE_IO:-ram}"
+    CONVERSATION_CACHE_MIB="${CONVERSATION_CACHE_MIB:-98304}"
+    REASONING_EFFORT="${REASONING_EFFORT:-medium}"
+    PAGED_KV="${PAGED_KV:-false}"
+    PAGED_KV_EVICTION="${PAGED_KV_EVICTION:-lru}"
+    PAGED_KV_BLOCKS="${PAGED_KV_BLOCKS:-0}"
+    PAGED_KV_SNAPSHOT_MIB="${PAGED_KV_SNAPSHOT_MIB:-0}"
+else
+    MODEL_ALIAS="${MODEL_ALIAS:-cogitx-slm-moe}"
+    KV_FORMAT="${KV_FORMAT:-fp8}"
+    MAX_CONTEXT="${MAX_CONTEXT:-131072}"
+    MAX_RUNNING="${MAX_RUNNING:-16}"
+    MAX_QUEUE="${MAX_QUEUE:-64}"
+    KV_POOL="${KV_POOL:-}"
+    DRAFTER="${DRAFTER:-}"
+    PLE_IO="${PLE_IO:-}"
+    CONVERSATION_CACHE_MIB="${CONVERSATION_CACHE_MIB:-0}"
+    REASONING_EFFORT="${REASONING_EFFORT:-none}"
+    PAGED_KV="${PAGED_KV:-true}"
+    PAGED_KV_EVICTION="${PAGED_KV_EVICTION:-lru}"
+    PAGED_KV_BLOCKS="${PAGED_KV_BLOCKS:-0}"
+    PAGED_KV_SNAPSHOT_MIB="${PAGED_KV_SNAPSHOT_MIB:-0}"
+fi
+ANSWER_ROOM="${ANSWER_ROOM:-}"
 
 if [[ ! -x "${BASALT_BIN}" ]]; then
     echo "ERROR: Basalt binary not found at ${BASALT_BIN}. Run ./scripts/paged-kv/build.sh first." >&2
@@ -82,8 +115,9 @@ if [[ -z "${PYTHON_BIN:-}" ]]; then
     fi
 fi
 
-export MODEL_PATH MODEL_ALIAS GPU_INDEX KV_FORMAT MAX_CONTEXT MAX_RUNNING REASONING_EFFORT ANSWER_ROOM
+export MODEL_FAMILY MODEL_PATH MODEL_ALIAS GPU_INDEX KV_FORMAT MAX_CONTEXT MAX_RUNNING REASONING_EFFORT ANSWER_ROOM
 export VRAM_RESERVE_MIB RAM_RESERVE_MIB PAGED_KV PAGED_KV_EVICTION PAGED_KV_BLOCKS PAGED_KV_SNAPSHOT_MIB HOST PORT MAX_QUEUE API_KEY
+export KV_POOL DRAFTER PLE_IO CONVERSATION_CACHE_MIB
 # Re-run config writer with exported env vars
 python3 - "${CONFIG_OUT}" <<'PYEOF'
 import json, os, sys
@@ -92,6 +126,7 @@ out_path = sys.argv[1]
 def as_bool(v: str) -> bool:
     return v.strip().lower() in ("1", "true", "yes", "on")
 
+family = os.environ["MODEL_FAMILY"]
 model_entry = {
     "model": os.environ["MODEL_PATH"],
     "alias": os.environ["MODEL_ALIAS"],
@@ -103,15 +138,26 @@ model_entry = {
     "reasoning-effort": os.environ["REASONING_EFFORT"],
     "vram-reserve-mib": int(os.environ["VRAM_RESERVE_MIB"]),
     "ram-reserve-mib": int(os.environ["RAM_RESERVE_MIB"]),
-    "paged-kv": as_bool(os.environ["PAGED_KV"]),
-    "paged-kv-eviction": os.environ["PAGED_KV_EVICTION"],
 }
-blocks = int(os.environ["PAGED_KV_BLOCKS"])
-if blocks > 0:
-    model_entry["paged-kv-blocks"] = blocks
-snap_mib = int(os.environ["PAGED_KV_SNAPSHOT_MIB"])
-if snap_mib > 0:
-    model_entry["paged-kv-snapshot-mib"] = snap_mib
+if family == "qwen4":
+    if os.environ.get("KV_POOL"):
+        model_entry["kv-pool"] = os.environ["KV_POOL"]
+    if os.environ.get("DRAFTER"):
+        model_entry["drafter"] = os.environ["DRAFTER"]
+    if os.environ.get("PLE_IO"):
+        model_entry["ple-io"] = os.environ["PLE_IO"]
+    cc_mib = int(os.environ.get("CONVERSATION_CACHE_MIB", "0"))
+    if cc_mib > 0:
+        model_entry["conversation-cache-mib"] = cc_mib
+else:
+    model_entry["paged-kv"] = as_bool(os.environ["PAGED_KV"])
+    model_entry["paged-kv-eviction"] = os.environ["PAGED_KV_EVICTION"]
+    blocks = int(os.environ["PAGED_KV_BLOCKS"])
+    if blocks > 0:
+        model_entry["paged-kv-blocks"] = blocks
+    snap_mib = int(os.environ["PAGED_KV_SNAPSHOT_MIB"])
+    if snap_mib > 0:
+        model_entry["paged-kv-snapshot-mib"] = snap_mib
 if os.environ.get("ANSWER_ROOM"):
     ar = os.environ["ANSWER_ROOM"].strip()
     model_entry["answer-room"] = int(ar) if ar.isdigit() else ar
@@ -135,12 +181,16 @@ with open(out_path, "w") as f:
 PYEOF
 
 echo "============================================================"
-echo " OpenAI-Compatible Paged-KV Inference Server"
+echo " OpenAI-Compatible Inference Server (${MODEL_FAMILY})"
 echo "  Endpoint:   http://${HOST}:${PORT}/v1"
 echo "  Health:     http://${HOST}:${PORT}/health"
 echo "  Model ID:   ${MODEL_ALIAS}"
+if [[ "${MODEL_FAMILY}" == "qwen4" ]]; then
+echo "  KV Format:  ${KV_FORMAT} | kv-pool=${KV_POOL} | drafter=${DRAFTER} | ple-io=${PLE_IO}"
+else
 echo "  KV Format:  ${KV_FORMAT} | paged-kv=${PAGED_KV} (${PAGED_KV_EVICTION})"
-echo "  Limits:     max-context=${MAX_CONTEXT} | max-running=${MAX_RUNNING}"
+fi
+echo "  Limits:     max-context=${MAX_CONTEXT} | max-running=${MAX_RUNNING} | reasoning=${REASONING_EFFORT}"
 echo "  Config:     ${CONFIG_OUT}"
 echo "============================================================"
 

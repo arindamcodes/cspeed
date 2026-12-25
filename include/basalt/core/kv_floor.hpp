@@ -13,12 +13,14 @@
 namespace basalt::core {
 
 constexpr int64_t kKvFloorFull = -1;   ///< the floor is everything the pool could need: --max-running x --max-context
+constexpr int64_t kKvFloorAuto = -2;   ///< preallocate all free VRAM beside the expert cache (leaving prefill headroom)
 
-/// A --kv-pool value: "on" -> 0 (elastic, no floor), "full" -> kKvFloorFull, a token count (a plain integer or one with a
+/// A --kv-pool value: "on" -> 0 (elastic, no floor), "full" -> kKvFloorFull, "auto" -> kKvFloorAuto, a token count (a plain integer or one with a
 /// k or M suffix, x1000 and x1000000) -> that count. False with `err` for anything else.
 inline bool parse_kv_floor(const std::string& v, int64_t& floor, std::string& err) {
     if (v == "on") return floor = 0, true;
     if (v == "full") return floor = kKvFloorFull, true;
+    if (v == "auto") return floor = kKvFloorAuto, true;
     uint64_t mult = 1;
     std::string digits = v;
     if (!digits.empty() && (digits.back() == 'k' || digits.back() == 'K' || digits.back() == 'M')) {
@@ -46,9 +48,9 @@ uint64_t kv_floor_size(int64_t floor, int slots, int64_t context, F bytes) {
     return (uint64_t) whole * bytes(context) + (rest > 0 ? bytes(rest) : 0);
 }
 
-/// The floor in words: "on", "full" or "300000 tokens".
+/// The floor in words: "on", "full", "auto" or "300000 tokens".
 inline std::string kv_floor_text(int64_t floor) {
-    return floor == 0 ? "on" : floor == kKvFloorFull ? "full" : std::to_string((long long) floor) + " tokens";
+    return floor == 0 ? "on" : floor == kKvFloorFull ? "full" : floor == kKvFloorAuto ? "auto" : std::to_string((long long) floor) + " tokens";
 }
 
 /// What a floor holds on one card: `slots` conversations of at most `context` positions, `conv(p)` the pages one of p
