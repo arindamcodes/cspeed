@@ -21,6 +21,13 @@ bool clear_extent(void* data, uint64_t bytes, bool& idle, cudaStream_t stream = 
 }
 }  // namespace
 
+ElasticArray::SharedHandle::~SharedHandle() {
+    if (!handle) return;
+    const OnDevice on_device(device);
+    if (reservoir) reservoir->give(handle);
+    else (void) vmm::release(handle);
+}
+
 ElasticArray::~ElasticArray() {
     if (!base_) return;
     const OnDevice on_device(device_);
@@ -29,14 +36,115 @@ ElasticArray::~ElasticArray() {
         return;
     }
     if (cudaDeviceSynchronize() != cudaSuccess) return;
-    for (const Extent& e : extents_) {
-        if (reservoir_) {
+    for (Extent& e : extents_) {
+        if (e.shared) {
+            (void) vmm::unmap_only(base_ + e.off, e.bytes);
+            e.shared.reset();
+        } else if (reservoir_) {
             if (vmm::unmap_only(base_ + e.off, e.bytes)) reservoir_->give(e.handle);
         } else {
             vmm::unmap(base_ + e.off, e.bytes, e.handle);
         }
     }
     vmm::release_range(base_, reserved_);
+}
+
+uint64_t ElasticArray::owned_backed() const {
+    if (plain_) return backed_;
+    uint64_t b = 0;
+    for (const Extent& e : extents_)
+        if (!e.is_alias) b += e.bytes;
+    return b;
+}
+
+std::vector<std::pair<uint64_t, uint64_t>> ElasticArray::extent_spans() const {
+    std::vector<std::pair<uint64_t, uint64_t>> out;
+    out.reserve(extents_.size());
+    for (const Extent& e : extents_) out.emplace_back(e.off, e.bytes);
+    return out;
+}
+
+uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t limit_bytes, std::string& err) {
+    if (unusable_ || plain_ || !base_ || src.unusable_ || src.plain_ || !src.base_ || src.device_ != device_ ||
+        limit_bytes == 0 || src.extents_.empty())
+        return 0;
+    const OnDevice on_device(device_);
+    trim(0);
+    if (unusable_ || backed_ != 0) return 0;
+    uint64_t shared_end = 0;
+    for (Extent& se : src.extents_) {
+        if (se.off != shared_end) break;
+        if (se.off + se.bytes > limit_bytes || se.off + se.bytes > reserved_) break;
+        if (!se.shared) {
+            if (!vmm::set_access(src.base_ + se.off, se.bytes, /*writable=*/false)) {
+                err = "VMM set_access(RO) failed on source prefix extent";
+                break;
+            }
+            auto sh = std::make_shared<SharedHandle>();
+            sh->handle = se.handle;
+            sh->reservoir = src.reservoir_;
+            sh->device = src.device_;
+            se.shared = std::move(sh);
+            if (se.off + se.bytes > src.shared_bytes_) src.shared_bytes_ = se.off + se.bytes;
+        }
+        if (!vmm::map_handle_ro(base_ + se.off, se.bytes, se.handle)) {
+            err = "VMM map_handle_ro failed on shared prefix extent";
+            break;
+        }
+        extents_.push_back(Extent{se.off, se.bytes, se.handle, se.shared, /*is_alias=*/true});
+        shared_end = se.off + se.bytes;
+    }
+    backed_ = shared_end;
+    shared_bytes_ = shared_end;
+    if (shared_end > 0) reservoir_ = src.reservoir_;
+    return shared_end;
+}
+
+bool ElasticArray::unshare_from(uint64_t cut_bytes, std::string& err, KvReservoir* reservoir) {
+    if (unusable_ || plain_ || shared_bytes_ == 0 || cut_bytes >= shared_bytes_) return true;
+    const OnDevice on_device(device_);
+    if (cut_bytes == 0) {
+        trim(0, reservoir);
+        return !unusable_;
+    }
+    // Find first extent overlapping [cut_bytes, shared_bytes_).
+    size_t first = extents_.size();
+    for (size_t i = 0; i < extents_.size(); ++i) {
+        if (extents_[i].off + extents_[i].bytes > cut_bytes) {
+            first = i;
+            break;
+        }
+    }
+    if (first == extents_.size()) return true;
+    const uint64_t keep_off = extents_[first].off;
+    const uint64_t copy_len = cut_bytes > keep_off ? cut_bytes - keep_off : 0;
+    void* tmp = nullptr;
+    if (copy_len > 0) {
+        if (cudaDeviceSynchronize() != cudaSuccess || cudaMalloc(&tmp, (size_t) copy_len) != cudaSuccess ||
+            cudaMemcpy(tmp, base_ + keep_off, (size_t) copy_len, cudaMemcpyDeviceToDevice) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess) {
+            if (tmp) cudaFree(tmp);
+            err = "VMM CoW snapshot failed during unshare_from";
+            return false;
+        }
+    }
+    trim(keep_off, reservoir);
+    if (unusable_) {
+        if (tmp) cudaFree(tmp);
+        err = "VMM trim failed during unshare_from";
+        return false;
+    }
+    if (copy_len > 0) {
+        const bool ok = ensure(cut_bytes, 0, err, nullptr, reservoir ? reservoir : reservoir_) &&
+                        cudaMemcpy(base_ + keep_off, tmp, (size_t) copy_len, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                        cudaDeviceSynchronize() == cudaSuccess;
+        cudaFree(tmp);
+        if (!ok) {
+            if (err.empty()) err = "VMM CoW restore failed during unshare_from";
+            return false;
+        }
+    }
+    return true;
 }
 
 bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules) {
@@ -135,12 +243,12 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
     }
     bool idle = false;
     if (!clear_extent(base_ + backed_, n, idle, (cudaStream_t) stream)) {
-        if (!idle) extents_.push_back({backed_, n, h});
+        if (!idle) extents_.push_back(Extent{backed_, n, h, {}, false});
         unusable_ = !idle || !vmm::unmap(base_ + backed_, n, h);
         err = "cannot initialize the array's new backing";
         return false;
     }
-    extents_.push_back({backed_, n, h});
+    extents_.push_back(Extent{backed_, n, h, {}, false});
     backed_ = want;
     return true;
 }
@@ -189,7 +297,7 @@ bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err
             err = "the array's new backing could not be mapped";
             return false;
         }
-        extents_.push_back({start + i * gran_, gran_, h});
+        extents_.push_back(Extent{start + i * gran_, gran_, h, {}, false});
     }
     bool idle = false;
     if (!clear_extent(base_ + start, n, idle, (cudaStream_t) stream)) {
@@ -210,15 +318,24 @@ void ElasticArray::trim(uint64_t bytes, KvReservoir*) {
         return;
     }
     while (!extents_.empty() && extents_.back().off >= bytes) {
-        const Extent& e = extents_.back();
-        if (reservoir_ ? !vmm::unmap_only(base_ + e.off, e.bytes) : !vmm::unmap(base_ + e.off, e.bytes, e.handle)) {   // its record stays: the range is not reused
-            unusable_ = true;
-            break;
+        Extent& e = extents_.back();
+        if (e.shared) {
+            if (!vmm::unmap_only(base_ + e.off, e.bytes)) {
+                unusable_ = true;
+                break;
+            }
+            e.shared.reset();
+        } else {
+            if (reservoir_ ? !vmm::unmap_only(base_ + e.off, e.bytes) : !vmm::unmap(base_ + e.off, e.bytes, e.handle)) {   // its record stays: the range is not reused
+                unusable_ = true;
+                break;
+            }
+            if (reservoir_) reservoir_->give(e.handle);
         }
-        if (reservoir_) reservoir_->give(e.handle);
         extents_.pop_back();
     }
     backed_ = std::min(backed_, extents_.empty() ? 0 : extents_.back().off + extents_.back().bytes);
+    shared_bytes_ = std::min(shared_bytes_, backed_);
 }
 
 }  // namespace basalt::core

@@ -68,11 +68,20 @@ public:
     /// first `cells` cells and `margin_cells` past them: whole pages and whole granules of `gran` bytes, at most the array.
     static uint64_t array_bytes(uint64_t page_bytes, uint64_t tail_bytes, int64_t pages, int64_t page_cells, int64_t margin_cells,
                                 uint64_t gran, int64_t cells);
-    /// VRAM backing the arrays now, and what backing the first `cells` cells takes.
+    /// VRAM backing the arrays now (physical VRAM owned, excluding zero-copy shared aliases), and what backing the first `cells` cells takes.
     uint64_t mapped_bytes() const;
     uint64_t bytes_for(int64_t cells) const;
     /// The VRAM `map(cells)` would add (0 when `cells` is covered already).
     uint64_t grow_bytes(int64_t cells) const;
+    /// True if any array currently has read-only shared VMM prefix extents.
+    bool has_shared() const;
+    /// Zero-copy map immutable VMM extents strictly below `positions` from `src` into this arena.
+    /// Returns true if zero-copy sharing is active on this arena.
+    bool share_prefix_from(KvArena& src, int64_t positions, std::string& err);
+    /// Linearly copies the non-shared boundary tail [shared_bytes, end_bytes(positions)) of each array from `src`.
+    bool copy_tail_from(const KvArena& src, int64_t positions, std::string& err);
+    /// Ensures cells at or above `pos` are backed by private writable mappings (CoW / unshare).
+    bool prepare_write_at(int64_t pos, std::string& err);
 
     /// Backs at least the first `cells` cells (whole pages, at most the context).  The new bytes are zeroed on the
     /// legacy stream before this returns, so a fresh page reads as a page a fresh session zeroed.  On failure what was
@@ -96,6 +105,7 @@ private:
         uint64_t mapped() const { return extents.empty() ? 0 : extents.back().off + extents.back().bytes; }
     };
     uint64_t need(const Array& a, int64_t cells) const;
+    void sync_extents(Array& a);
     void recount();
     std::vector<Array> arrays_;
     int64_t pages_ = 0;

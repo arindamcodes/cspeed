@@ -88,6 +88,8 @@ struct PrepSegs {
     int row0[kWindowSegsMax + 1] = {};
     uint16_t* kc[kWindowSegsMax] = {};
     uint16_t* vc[kWindowSegsMax] = {};
+    uint16_t* const* kc_dev = nullptr;        ///< optional device table [n] of k_cache pointers for slot-agnostic graphs
+    uint16_t* const* vc_dev = nullptr;        ///< optional device table [n] of v_cache pointers for slot-agnostic graphs
     const int32_t* cell0[kWindowSegsMax] = {};
     int64_t cell_host[kWindowSegsMax] = {};   ///< a segment's first cell when it has no cell0 pointer
     KvInt8 q8[kWindowSegsMax] = {};

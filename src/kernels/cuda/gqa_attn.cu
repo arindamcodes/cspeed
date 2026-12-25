@@ -69,6 +69,8 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
     }
     DecSegs d;
     d.n = n_seg;
+    d.kc_dev = reinterpret_cast<const __half* const*>(segs[0].kc_dev);
+    d.vc_dev = reinterpret_cast<const __half* const*>(segs[0].vc_dev);
     for (int k = 0; k < n_seg; ++k) {
         const GqaSeg& g = segs[k];
         if (g.T < 1 || g.pos0 + g.T > max_cells || d.row0[k] + g.T > kGqaMaxWindow) {
@@ -186,6 +188,8 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
     const int n_chunks = (int) ((scratch_cells + CHUNK - 1) / CHUNK) + 1;
     DecSegs d;
     d.n = n_seg;
+    d.kc_dev = reinterpret_cast<const __half* const*>(segs[0].kc_dev);
+    d.vc_dev = reinterpret_cast<const __half* const*>(segs[0].vc_dev);
     for (int k = 0; k < n_seg; ++k) {
         const GqaWindowSeg& g = segs[k];
         if (g.T < 1 || g.window <= 0 || g.pos0 < 0 || g.cap <= 0 || g.hi < g.pos0 + g.T || g.min_pos < 0 ||

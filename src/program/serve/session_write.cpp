@@ -206,6 +206,19 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
     if (ram_on) {
         const auto cover = conversations->covers_park(live, live_imgs, checks, cvec_cached);
+        // Under multi-slot batch serving, if the outgoing 1-turn conversation only extends a shared system-prompt
+        // root checkpoint by a short tail (< 512 tokens) and that root is already parked in RAM, skip parking a
+        // redundant multi-hundred-MiB duplicate copy (multi-turn / unique-context users >= 512 tokens still park).
+        if (!cover && o.batch > 1 && live_imgs.empty()) {
+            const ConvCheckpoint* root_ck = nullptr;
+            for (const ConvCheckpoint& c : checks)
+                if (c.source == ConvCheckpoint::kRoot && (!root_ck || c.ids.size() > root_ck->ids.size())) root_ck = &c;
+            if (root_ck != nullptr && root_ck->ids.size() >= 1024 && live.size() > root_ck->ids.size() &&
+                live.size() - root_ck->ids.size() < 512) {
+                const auto m = conversations->best(live, live_imgs, cvec_cached);
+                if (m.tokens >= (int64_t) root_ck->ids.size()) return true;
+            }
+        }
         const size_t dropped = cover
             ? conversations->refresh_park(*cover, live, live_imgs, checks, cvec_cached)
             : conversations->drop_superseded(live, live_imgs, checks, cvec_cached);

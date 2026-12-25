@@ -19,7 +19,11 @@ int SessionRuntime::init_before_input() {
         bs.resize((size_t) o.batch);
         slot_sampling.resize((size_t) o.batch);
     }
-    conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots,
+    int conv_slots = o.conversation_cache_slots;
+    if (o.conversation_cache_mib > 0 && o.batch > 1 && conv_slots == basalt::model::flag_default::conversation_cache_slots) {
+        conv_slots = std::max(conv_slots, std::max(o.batch * 4, 256));
+    }
+    conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) conv_slots,
                           o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
     if (o.conversation_cache_mib > 0 && o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
         basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB leaves first");

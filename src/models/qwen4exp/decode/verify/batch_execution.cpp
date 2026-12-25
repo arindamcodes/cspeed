@@ -334,8 +334,9 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
 bool Verifier::commit_slots_end(std::string& err) {
     const OnDevice on_device(device_);
     commit_pending_ = false;
-    if (cudaStreamWaitEvent(cs_, commit_done_, 0) != cudaSuccess) { err = "verify: batch commit join failed"; return false; }
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    const cudaError_t se = next_ == nullptr ? cudaEventSynchronize(commit_done_)
+                                            : (cudaStreamWaitEvent(cs_, commit_done_, 0) == cudaSuccess ? cudaStreamSynchronize(cs_)
+                                                                                                       : cudaGetLastError());
     if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
     ms_commit += ms_since(commit_t0_);
     return next_ == nullptr || next_->commit_slots(commit_next_keep_.empty() ? nullptr : commit_next_keep_.data(), err);

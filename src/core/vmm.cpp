@@ -276,6 +276,30 @@ bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     return false;
 }
 
+bool map_handle_ro(uint8_t* va, uint64_t bytes, unsigned long long handle) {
+    const Fns& v = fns();
+    if (!v.ok || handle == 0) return false;
+    const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
+    if (v.map(p, (size_t) bytes, 0, (CUmemGenericAllocationHandle) handle, 0) != CUDA_SUCCESS) return false;
+    CUmemAccessDesc access{};
+    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access.location.id = current_device();
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READ;
+    if (v.set_access(p, (size_t) bytes, &access, 1) == CUDA_SUCCESS) return true;
+    v.unmap(p, (size_t) bytes);
+    return false;
+}
+
+bool set_access(uint8_t* va, uint64_t bytes, bool writable) {
+    const Fns& v = fns();
+    if (!v.ok || va == nullptr || bytes == 0) return false;
+    CUmemAccessDesc access{};
+    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access.location.id = current_device();
+    access.flags = writable ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE : CU_MEM_ACCESS_FLAGS_PROT_READ;
+    return v.set_access(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes, &access, 1) == CUDA_SUCCESS;
+}
+
 bool unmap_only(uint8_t* va, uint64_t bytes) {
     if (va == nullptr || bytes == 0) return true;
     const Fns& v = fns();

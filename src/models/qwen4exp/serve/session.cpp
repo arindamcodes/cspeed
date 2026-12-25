@@ -40,8 +40,9 @@ void Session::reset() {
 // so a draft row it holds costs little; one window would cut each slot to a few rows).
 int Session::round_rows(int slots) const {
     if (e_.ver.zero_doorbell()) {
-        const int b = batch_rows(), want = slots * max_window();
-        return b > 0 && want >= 2 * b ? want / b * b : b;
+        // Keep C <= 64 packed into one single 256-row window (1x model weight read + 1x DFlash2 pass per round)
+        // with DeepInfer confidence-scheduled draft allocation rather than splitting into 2x256-row windows.
+        return batch_rows();
     }
     const int dm = e_.ver.dm_rows() > 0 ? e_.ver.dm_rows() : basalt::kernels::kVerifyHostPlanRows;
     return std::min(batch_rows(), std::max(slots, dm));
@@ -86,7 +87,7 @@ cudaStream_t Session::batch_stream() const { return e_.ver.stream(); }
 bool Session::batch_reserve(const basalt::model::DecodeRequest& r, std::string& err) {
     if (r.pos == 0) clear_drawn();
     if (!e_.commit_settle(err)) return false;
-    return r.pos > 0 || e_.zero_slot(b_, err);
+    return r.pos > 0 ? e_.slot_prepare_write(b_, r.pos, err) : e_.zero_slot(b_, err);
 }
 
 bool Session::batch_forward(const basalt::model::BatchView& v, std::string& err) {
@@ -183,6 +184,8 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
     if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
     if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
+    if (r.pos > 0 && !e_.slot_prepare_write(b_, r.pos, err)) return {Status::Error, err};
+    if (const Result br = e_.slot_kv_back(b_, r.pos + r.n_tokens); !br.ok()) return br;
     if (!e_.slot_windows(&self, &r, 1, err)) return {Status::Error, err};
     if (r.row_tokens != nullptr) std::copy(e_.chain(0).out, e_.chain(0).out + r.n_tokens, r.row_tokens);
     if (r.next_token != nullptr) *r.next_token = e_.chain(0).out[r.n_tokens - 1];
@@ -682,6 +685,8 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
     if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
+    if (r.pos > 0 && !e_.slot_prepare_write(b_, r.pos, err)) return {Status::Error, err};
+    if (const Result br = e_.slot_kv_back(b_, r.pos + r.n_tokens); !br.ok()) return br;
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
     const int64_t stopped = e_.slot_read(b_, r, err, this);

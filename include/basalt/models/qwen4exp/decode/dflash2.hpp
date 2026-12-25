@@ -271,6 +271,8 @@ private:
     float* conf_ = nullptr;
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
     float* h_conf_ = nullptr;
+    uint16_t** d_ring_ptrs_ = nullptr;   // [2 * layers * kBatchSlots] device ring K/V pointer table for slot-agnostic graphs
+    uint16_t** h_ring_ptrs_ = nullptr;   // pinned staging for d_ring_ptrs_
     int64_t att_cells_ = 0;
     int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
     int blk_ = 0;               // the block of the batch draft in flight (batch_block), its drafts blk_ - 1 a slot
@@ -282,10 +284,14 @@ private:
     bool df_batch_graph_on_ = true;
     bool batch_warmed_ = false;
     struct BatchGraph {
-        std::vector<int> key;   // [out0, sess[0..count-1]]
+        int out0 = 0;
+        int B = 0;
+        int count = 0;
         cudaGraphExec_t exec = nullptr;
         bool tried = false;
+        uint64_t last_used = 0;
     };
+    uint64_t batch_graph_clock_ = 0;
     std::vector<BatchGraph> batch_graphs_;
 };
 

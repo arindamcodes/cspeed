@@ -57,6 +57,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_conf_) cudaFreeHost(h_conf_);
     if (h_draws_) cudaFreeHost(h_draws_);
+    if (h_ring_ptrs_) cudaFreeHost(h_ring_ptrs_);
     if (pred_host_) cudaFreeHost(pred_host_);
     if (succ_host_) cudaFreeHost(succ_host_);
     for (Lane& ln : lane_)
@@ -540,6 +541,13 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
     const int groups = (int) (N / c_.conv_group);
     int32_t* ht = h_meta_ + (size_t) 4 * B * out0;
     if (!draft_ok(cudaMemcpyAsync(tok_, ht, (size_t) RB * 4 * 4, cudaMemcpyHostToDevice, s), err)) return false;
+    const size_t rbase = (size_t) out0 * (size_t) (2 * c_.layers);
+    if (use_pos_dev && d_ring_ptrs_ != nullptr && h_ring_ptrs_ != nullptr) {
+        const size_t nptrs = (size_t) (2 * c_.layers) * (size_t) count;
+        if (!draft_ok(cudaMemcpyAsync(d_ring_ptrs_ + rbase, h_ring_ptrs_ + rbase, nptrs * sizeof(uint16_t*),
+                                      cudaMemcpyHostToDevice, s), err))
+            return false;
+    }
     native_embed()->gather_dev(tok_, RB, x_, s);
     const int32_t* pos3 = tok_ + RB;
     kernels::WindowSegs segs;
@@ -569,6 +577,10 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
         kernels::PrepSegs ps;   // the blocks' q/k preparation and ring writes in one launch
         ps.n = count;
         for (int i = 0; i <= count; ++i) ps.row0[i] = i * B;
+        uint16_t* const* lk_dev = use_pos_dev ? d_ring_ptrs_ + rbase + (size_t) (2 * l) * (size_t) count : nullptr;
+        uint16_t* const* lv_dev = use_pos_dev ? d_ring_ptrs_ + rbase + (size_t) (2 * l + 1) * (size_t) count : nullptr;
+        ps.kc_dev = lk_dev;
+        ps.vc_dev = lv_dev;
         for (int i = 0; i < count; ++i) {
             const Ring& rg = rings_[(size_t) sess[i]][(size_t) l];
             ps.kc[i] = rg.k;
@@ -583,6 +595,10 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
             g = kernels::GqaWindowSeg{};
             g.k_cache = rg.k;
             g.v_cache = rg.v;
+            if (i == 0 && use_pos_dev) {
+                g.kc_dev = lk_dev;
+                g.vc_dev = lv_dev;
+            }
             g.pos0 = use_pos_dev ? 0 : pos[i];
             g.T = B;
             g.hi = use_pos_dev ? B : pos[i] + B;
@@ -678,18 +694,34 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
         }
     }
     bool launched_graph = false;
-    if (df_batch_graph_on_ && pos_ok && topk_scr_ != nullptr) {
-        std::vector<int> key;
-        key.reserve((size_t) count + 1);
-        key.push_back(out0);
-        key.push_back(B);
-        for (int i = 0; i < count; ++i) key.push_back(sess[i]);
+    if (df_batch_graph_on_ && pos_ok && topk_scr_ != nullptr && d_ring_ptrs_ != nullptr && h_ring_ptrs_ != nullptr) {
+        const size_t rbase = (size_t) out0 * (size_t) (2 * c_.layers);
+        for (int l = 0; l < c_.layers; ++l) {
+            uint16_t** hk = h_ring_ptrs_ + rbase + (size_t) (2 * l) * (size_t) count;
+            uint16_t** hv = h_ring_ptrs_ + rbase + (size_t) (2 * l + 1) * (size_t) count;
+            for (int i = 0; i < count; ++i) {
+                const Ring& rg = rings_[(size_t) sess[i]][(size_t) l];
+                hk[i] = rg.k;
+                hv[i] = rg.v;
+            }
+        }
         BatchGraph* bg = nullptr;
         for (BatchGraph& g : batch_graphs_)
-            if (g.key == key) { bg = &g; break; }
-        if (bg == nullptr && batch_graphs_.size() < 16) {
-            batch_graphs_.push_back(BatchGraph{key, nullptr, false});
-            bg = &batch_graphs_.back();
+            if (g.out0 == out0 && g.B == B && g.count == count) { bg = &g; break; }
+        if (bg == nullptr) {
+            constexpr size_t kMaxBatchGraphs = 64;
+            if (batch_graphs_.size() >= kMaxBatchGraphs) {
+                auto victim = std::min_element(batch_graphs_.begin(), batch_graphs_.end(),
+                                               [](const BatchGraph& a, const BatchGraph& b) { return a.last_used < b.last_used; });
+                if (victim->exec != nullptr) cudaGraphExecDestroy(victim->exec);
+                *victim = BatchGraph{out0, B, count, nullptr, false, ++batch_graph_clock_};
+                bg = &(*victim);
+            } else {
+                batch_graphs_.push_back(BatchGraph{out0, B, count, nullptr, false, ++batch_graph_clock_});
+                bg = &batch_graphs_.back();
+            }
+        } else {
+            bg->last_used = ++batch_graph_clock_;
         }
         if (bg != nullptr && bg->exec != nullptr) {
             if (cudaGraphLaunch(bg->exec, s) == cudaSuccess) {

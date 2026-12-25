@@ -419,11 +419,14 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     q_ids_ = (int32_t*) dev(q_cells * sizeof(int32_t), ok);
     q_p_ = (float*) dev(q_cells * sizeof(float), ok);
     d_draws_ = (kernels::CandidateDraw*) dev((size_t) kBatchSlots * sizeof(kernels::CandidateDraw), ok);
+    const size_t ring_ptr_count = (size_t) std::max(1, c_.layers) * 2 * (size_t) kBatchSlots;
+    d_ring_ptrs_ = (uint16_t**) dev(ring_ptr_count * sizeof(uint16_t*), ok);
     if (!ok || cudaHostAlloc((void**) &h_meta_, (size_t) (4 * RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_ids_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_conf_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_draws_, (size_t) kBatchSlots * sizeof(kernels::CandidateDraw), cudaHostAllocDefault) !=
-            cudaSuccess) {
+            cudaSuccess ||
+        cudaHostAlloc((void**) &h_ring_ptrs_, ring_ptr_count * sizeof(uint16_t*), cudaHostAllocDefault) != cudaSuccess) {
         err = "dflash2: out of device memory for its rings and scratch";
         return false;
     }

@@ -720,6 +720,7 @@ private:
     bool stage_regions(size_t k, int b, std::vector<basalt::core::DeviceRegion>& out, std::string& e);
     bool cards_idle(const char* what, std::string& e);
     bool zero_slot(int b, std::string& e);
+    bool slot_prepare_write(int b, int64_t pos, std::string& e, bool reback = true);
     basalt::model::Result slot_kv_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
     void room_take();

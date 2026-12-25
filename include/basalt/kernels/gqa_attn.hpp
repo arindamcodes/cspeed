@@ -77,6 +77,8 @@ struct GqaSeg {
     int T = 0;
     const uint16_t* k_cache = nullptr;
     const uint16_t* v_cache = nullptr;
+    const uint16_t* const* kc_dev = nullptr;   ///< optional device table [n_seg] of k_cache pointers (set on seg 0)
+    const uint16_t* const* vc_dev = nullptr;   ///< optional device table [n_seg] of v_cache pointers (set on seg 0)
     int64_t pos0 = 0;
     const int32_t* pos_dev = nullptr;
     KvInt8 q8 = {};
@@ -133,6 +135,8 @@ struct GqaWindowSeg {
                                         ///< max(min_pos, *pos_dev - window + 1)) for captured graphs; callers keep
                                         ///< min_pos <= pos0 at capture and min_pos <= *pos_dev at replay
     bool causal = false;                ///< row t sees positions below pos0 + t + 1 only (a causal drafter's block)
+    const uint16_t* const* kc_dev = nullptr;   ///< optional device table [n_seg] of k_cache pointers (set on seg 0)
+    const uint16_t* const* vc_dev = nullptr;   ///< optional device table [n_seg] of v_cache pointers (set on seg 0)
 };
 /// gqa_window_attn for up to kWindowSegsMax segments of any rows in one launch (segment k's rows after segment k - 1's in
 /// q and out), each row what its segment alone gives; `scratch` holds gqa_decode_scratch_floats(scratch_cells, the rows of

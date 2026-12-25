@@ -5,6 +5,7 @@
 #include "basalt/core/kv_reservoir.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -42,18 +43,39 @@ public:
     bool out_of_memory() const { return out_of_memory_; }
     uint8_t* data() const { return base_; }
     uint64_t backed() const { return backed_; }
+    /// Physical VRAM owned by this array (excludes zero-copy read-only aliases mapped from another ElasticArray).
+    uint64_t owned_backed() const;
+    /// Byte prefix currently mapped read-only as shared extents.
+    uint64_t shared_bytes() const { return shared_bytes_; }
+    bool has_shared() const { return shared_bytes_ > 0; }
+    /// Zero-copy map immutable extents of `src` strictly below `limit_bytes` as read-only VMM aliases into this array.
+    /// Returns total bytes mapped zero-copy (always a multiple of gran_ and <= limit_bytes).
+    uint64_t share_prefix_from(ElasticArray& src, uint64_t limit_bytes, std::string& err);
+    /// Ensures bytes at or above `cut_bytes` are writable private mappings (unmaps/CoWs any shared read-only extents
+    /// overlapping [cut_bytes, shared_bytes_)). O(1) no-op when cut_bytes >= shared_bytes_.
+    bool unshare_from(uint64_t cut_bytes, std::string& err, KvReservoir* reservoir = nullptr);
+    /// Current extent offsets/sizes (for mirroring in KvArena).
+    std::vector<std::pair<uint64_t, uint64_t>> extent_spans() const;
     uint64_t capacity() const { return reserved_; }
     /// The array is one whole allocation (no virtual memory management): backed and zeroed from open, never trimmed.
     bool plain() const { return plain_; }
 
 private:
     bool ensure_paged(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir& reservoir);
+    struct SharedHandle {
+        unsigned long long handle = 0;
+        KvReservoir* reservoir = nullptr;
+        int device = -1;
+        ~SharedHandle();
+    };
     struct Extent {
-        uint64_t off, bytes;
-        unsigned long long handle;
+        uint64_t off = 0, bytes = 0;
+        unsigned long long handle = 0;
+        std::shared_ptr<SharedHandle> shared;
+        bool is_alias = false;
     };
     uint8_t* base_ = nullptr;
-    uint64_t reserved_ = 0, backed_ = 0, gran_ = 0, step_ = 0;
+    uint64_t reserved_ = 0, backed_ = 0, gran_ = 0, step_ = 0, shared_bytes_ = 0;
     int device_ = -1;
     bool unusable_ = false;   // a map, clear or release could not be confirmed: the range's backing is not known
     bool out_of_memory_ = false;

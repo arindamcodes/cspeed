@@ -53,6 +53,8 @@ struct DecSegs {
     int tile0[kMaxSegs + 1] = {};
     const __half* kc[kMaxSegs] = {};
     const __half* vc[kMaxSegs] = {};
+    const __half* const* kc_dev = nullptr;
+    const __half* const* vc_dev = nullptr;
     KvInt8 q8[kMaxSegs] = {};
     KvFar far_kv[kMaxSegs] = {};
     Range r[kMaxSegs];
@@ -83,9 +85,9 @@ __device__ __forceinline__ Range seg_range(const DevDecSegs& s, int k) {
     r.tree_mask = s.meta->tree_mask[k];
     return r;
 }
-__device__ __forceinline__ const __half* seg_kc(const DecSegs& s, int k) { return s.kc[k]; }
+__device__ __forceinline__ const __half* seg_kc(const DecSegs& s, int k) { return s.kc_dev ? s.kc_dev[k] : s.kc[k]; }
 __device__ __forceinline__ const __half* seg_kc(const DevDecSegs& s, int k) { return (const __half*) s.kv[(size_t) k * (size_t) s.kv_stride].kc; }
-__device__ __forceinline__ const __half* seg_vc(const DecSegs& s, int k) { return s.vc[k]; }
+__device__ __forceinline__ const __half* seg_vc(const DecSegs& s, int k) { return s.vc_dev ? s.vc_dev[k] : s.vc[k]; }
 __device__ __forceinline__ const __half* seg_vc(const DevDecSegs& s, int k) { return (const __half*) s.kv[(size_t) k * (size_t) s.kv_stride].vc; }
 __device__ __forceinline__ KvInt8 seg_q8(const DecSegs& s, int k) { return s.q8[k]; }
 __device__ __forceinline__ KvInt8 seg_q8(const DevDecSegs& s, int k) { return s.kv[(size_t) k * (size_t) s.kv_stride].q8; }

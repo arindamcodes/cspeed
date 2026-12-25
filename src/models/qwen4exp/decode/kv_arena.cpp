@@ -98,9 +98,78 @@ void KvArena::recount() {
     cells_ = ring_ && pages >= pages_ ? INT64_MAX / 4 : std::max<int64_t>(pages * page_cells_ - margin_, 0);
 }
 
+void KvArena::sync_extents(Array& a) {
+    a.extents.clear();
+    if (!a.range) return;
+    for (const auto& sp : a.range->extent_spans()) a.extents.push_back({sp.first, sp.second});
+}
+
+bool KvArena::has_shared() const {
+    for (const Array& a : arrays_)
+        if (a.range && a.range->has_shared()) return true;
+    return false;
+}
+
+bool KvArena::share_prefix_from(KvArena& src, int64_t positions, std::string& err) {
+    if (flat_ || src.flat_ || ring_ || src.ring_ || arrays_.size() != src.arrays_.size() || arrays_.empty() ||
+        page_cells_ <= 0 || page_cells_ != src.page_cells_ || positions < page_cells_)
+        return false;
+    const int64_t whole_pages = positions / page_cells_;
+    bool any = false;
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        Array& dst_a = arrays_[i];
+        Array& src_a = src.arrays_[i];
+        if (dst_a.page_bytes != src_a.page_bytes || dst_a.tail_bytes != src_a.tail_bytes || !dst_a.contents.empty() ||
+            !src_a.contents.empty())
+            return false;
+        const uint64_t limit_bytes = (uint64_t) whole_pages * dst_a.page_bytes;
+        const uint64_t got = dst_a.range->share_prefix_from(*src_a.range, limit_bytes, err);
+        sync_extents(dst_a);
+        if (got > 0) any = true;
+    }
+    recount();
+    return any;
+}
+
+bool KvArena::copy_tail_from(const KvArena& src, int64_t positions, std::string& err) {
+    if (arrays_.size() != src.arrays_.size() || arrays_.empty() || page_cells_ <= 0) {
+        err = "KvArena::copy_tail_from: incompatible arenas";
+        return false;
+    }
+    const int64_t pages = std::min<int64_t>(pages_, (positions + page_cells_ - 1) / page_cells_);
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        const Array& dst_a = arrays_[i];
+        const Array& src_a = src.arrays_[i];
+        const uint64_t shared = dst_a.range ? dst_a.range->shared_bytes() : 0;
+        const uint64_t want = (uint64_t) pages * dst_a.page_bytes + dst_a.tail_bytes;
+        const uint64_t end = std::min<uint64_t>(want, std::min<uint64_t>(dst_a.mapped(), src_a.mapped()));
+        if (end <= shared) continue;
+        const cudaError_t e = cudaMemcpyAsync(dst_a.range->data() + shared, src_a.range->data() + shared,
+                                              (size_t) (end - shared), cudaMemcpyDeviceToDevice);
+        if (e != cudaSuccess) {
+            err = std::string("KvArena::copy_tail_from: ") + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool KvArena::prepare_write_at(int64_t pos, std::string& err) {
+    if (flat_ || !has_shared()) return true;
+    const int64_t whole_pages = pos > 0 ? pos / page_cells_ : 0;
+    for (Array& a : arrays_) {
+        if (!a.range || !a.range->has_shared()) continue;
+        const uint64_t cut_bytes = pos <= 0 ? 0 : (uint64_t) whole_pages * a.page_bytes;
+        if (!a.range->unshare_from(cut_bytes, err, reservoir_)) return false;
+        sync_extents(a);
+    }
+    recount();
+    return true;
+}
+
 uint64_t KvArena::mapped_bytes() const {
     uint64_t b = 0;
-    for (const Array& a : arrays_) b += a.mapped();
+    for (const Array& a : arrays_) b += a.range ? a.range->owned_backed() : a.mapped();
     return b;
 }
 
