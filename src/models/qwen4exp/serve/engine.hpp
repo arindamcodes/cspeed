@@ -740,6 +740,43 @@ private:
                          basalt::core::ConversationKvReuse* reuse = nullptr, size_t* reused_bytes = nullptr);
     bool slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e);
     bool slot_copy_cells(int from, int to, int64_t positions, std::string& e);
+    // VRAM-resident VMM Root Prefix Cache (pins up to 24 immutable experience roots directly in VRAM for <1ms attach)
+    struct VramPrefixStage {
+        basalt::core::KvArena::PinnedPrefix kv;
+        void* running_dev = nullptr;
+        size_t running_bytes = 0;
+        int device = -1;
+        VramPrefixStage() = default;
+        VramPrefixStage(VramPrefixStage&& o) noexcept
+            : kv(std::move(o.kv)), running_dev(o.running_dev), running_bytes(o.running_bytes), device(o.device) {
+            o.running_dev = nullptr;
+            o.running_bytes = 0;
+        }
+        VramPrefixStage& operator=(VramPrefixStage&& o) noexcept;
+        VramPrefixStage(const VramPrefixStage&) = delete;
+        VramPrefixStage& operator=(const VramPrefixStage&) = delete;
+        ~VramPrefixStage();
+        void release();
+    };
+    struct VramPrefixEntry {
+        std::vector<int32_t> ids;
+        int64_t positions = 0;
+        int32_t ple_prev[2] = {-1, -1};
+        int32_t ple_token = -1;
+        std::vector<VramPrefixStage> stages;
+        uint64_t vram_bytes = 0;
+        uint64_t last_used = 0;
+    };
+    static constexpr size_t kVramPrefixMaxEntries = 24;
+    static constexpr uint64_t kVramPrefixMaxBytes = 16ull << 30;
+    std::vector<VramPrefixEntry> vram_prefixes_;
+    uint64_t vram_prefix_bytes_ = 0;
+    uint64_t vram_prefix_clock_ = 0;
+    bool vram_prefix_enabled() const;
+    int64_t vram_prefix_match(const int32_t* tokens, int64_t n_tokens);
+    void slot_vram_prefix_pin(int b, const int32_t* tokens, int64_t positions);
+    bool slot_vram_prefix_restore(int b, const int32_t* tokens, int64_t positions, std::string& e);
+    void vram_prefix_clear();
     bool slot_cells_source(int b, std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions, std::string& e);
     bool slot_restore_cells_read(int b, const std::vector<basalt::core::ConversationKv>& shapes,
                                  basalt::core::ConversationKvRead& kv, int64_t positions, std::string& e);

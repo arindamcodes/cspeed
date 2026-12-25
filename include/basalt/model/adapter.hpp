@@ -415,6 +415,11 @@ public:
     virtual int64_t paged_prefix_match(const int32_t* tokens, int64_t n_tokens) { (void) tokens; (void) n_tokens; return 0; }
     virtual Result paged_prefix_restore(const int32_t* tokens, int64_t prefix_tokens) { (void) tokens; (void) prefix_tokens; return {Status::NotImplemented, "not paged"}; }
     virtual void paged_prefix_commit(const int32_t* tokens, int64_t n_tokens) { (void) tokens; (void) n_tokens; }
+    /// VRAM-resident VMM root prefix cache hooks (pins immutable prefix VMM handles + D2D running state in VRAM).
+    virtual bool vram_prefix_enabled() const { return false; }
+    virtual int64_t vram_prefix_match(const int32_t* tokens, int64_t n_tokens) { (void) tokens; (void) n_tokens; return 0; }
+    virtual Result vram_prefix_restore(const int32_t* tokens, int64_t prefix_tokens) { (void) tokens; (void) prefix_tokens; return {Status::NotImplemented, "no vram prefix cache"}; }
+    virtual void vram_prefix_pin(const int32_t* tokens, int64_t n_tokens) { (void) tokens; (void) n_tokens; }
     /// Whether the session gives its cells where they are (cells_source) and takes them from a disk read that left them
     /// in its files (restore_cells_read): a conversation RAM does not admit whole then goes to and from the disk tier a
     /// buffer at a time.

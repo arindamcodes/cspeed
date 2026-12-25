@@ -214,6 +214,7 @@ void Engine::at_exit() {
     ba_join();
     apply_pending(true);
     (void) xq_drain();
+    vram_prefix_clear();
     for (int st = 0; st < std::max(n_stages, 1); ++st)
         for (const std::string& r : stage_ver(st).route_report()) basalt::log::info("basalt serve", "%s", r.c_str());
     save_profile("exit");   // QUIT, or the server closed stdin

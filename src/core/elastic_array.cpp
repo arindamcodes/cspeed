@@ -64,6 +64,64 @@ std::vector<std::pair<uint64_t, uint64_t>> ElasticArray::extent_spans() const {
     return out;
 }
 
+uint64_t ElasticArray::pin_prefix(uint64_t limit_bytes, std::vector<PinnedExtent>& out, std::string& err) {
+    out.clear();
+    if (unusable_ || plain_ || !base_ || limit_bytes == 0 || extents_.empty()) return 0;
+    const OnDevice on_device(device_);
+    uint64_t pinned_end = 0;
+    uint64_t ro_begin = UINT64_MAX, ro_end = 0;
+    for (Extent& se : extents_) {
+        if (se.off != pinned_end) break;
+        if (se.off + se.bytes > limit_bytes) break;
+        if (!se.shared) {
+            if (ro_begin == UINT64_MAX) ro_begin = se.off;
+            ro_end = se.off + se.bytes;
+            auto sh = std::make_shared<SharedHandle>();
+            sh->handle = se.handle;
+            sh->reservoir = reservoir_;
+            sh->device = device_;
+            se.shared = std::move(sh);
+            if (se.off + se.bytes > shared_bytes_) shared_bytes_ = se.off + se.bytes;
+        }
+        out.push_back(PinnedExtent{se.off, se.bytes, se.handle, se.shared});
+        pinned_end = se.off + se.bytes;
+    }
+    if (ro_begin < ro_end && !vmm::set_access(base_ + ro_begin, ro_end - ro_begin, /*writable=*/false)) {
+        err = "VMM batched set_access(RO) failed during pin_prefix";
+        out.clear();
+        return 0;
+    }
+    return pinned_end;
+}
+
+uint64_t ElasticArray::attach_pinned(const std::vector<PinnedExtent>& pinned, KvReservoir* reservoir, std::string& err) {
+    if (unusable_ || plain_ || !base_ || pinned.empty()) return 0;
+    const OnDevice on_device(device_);
+    trim(0);
+    if (unusable_ || backed_ != 0) return 0;
+    uint64_t shared_end = 0;
+    for (const PinnedExtent& pe : pinned) {
+        if (pe.off != shared_end || pe.off + pe.bytes > reserved_ || !pe.shared) break;
+        if (!vmm::map_handle_raw(base_ + pe.off, pe.bytes, pe.handle)) {
+            err = "VMM map_handle_raw failed during attach_pinned";
+            break;
+        }
+        extents_.push_back(Extent{pe.off, pe.bytes, pe.handle, pe.shared, /*is_alias=*/true});
+        shared_end = pe.off + pe.bytes;
+    }
+    if (shared_end > 0 && !vmm::set_access(base_, shared_end, /*writable=*/false)) {
+        err = "VMM batched set_access(RO) failed during attach_pinned";
+        (void) vmm::unmap_only(base_, shared_end);
+        for (Extent& e : extents_) e.shared.reset();
+        extents_.clear();
+        shared_end = 0;
+    }
+    backed_ = shared_end;
+    shared_bytes_ = shared_end;
+    if (shared_end > 0) reservoir_ = pinned.front().shared->reservoir ? pinned.front().shared->reservoir : reservoir;
+    return shared_end;
+}
+
 uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t limit_bytes, std::string& err) {
     if (unusable_ || plain_ || !base_ || src.unusable_ || src.plain_ || !src.base_ || src.device_ != device_ ||
         limit_bytes == 0 || src.extents_.empty())
@@ -334,22 +392,45 @@ void ElasticArray::trim(uint64_t bytes, KvReservoir*) {
         unusable_ = true;
         return;
     }
-    while (!extents_.empty() && extents_.back().off >= bytes) {
-        Extent& e = extents_.back();
-        if (e.shared) {
-            if (!vmm::unmap_only(base_ + e.off, e.bytes)) {
-                unusable_ = true;
-                break;
-            }
-            e.shared.reset();
-        } else {
-            if (reservoir_ ? !vmm::unmap_only(base_ + e.off, e.bytes) : !vmm::unmap(base_ + e.off, e.bytes, e.handle)) {   // its record stays: the range is not reused
-                unusable_ = true;
-                break;
-            }
-            if (reservoir_) reservoir_->give(e.handle);
+    // Find first extent with off >= bytes and verify the tail is contiguous so we can unmap the entire range
+    // in a single cuMemUnmap syscall instead of O(N) per-2MiB driver calls.
+    size_t keep = extents_.size();
+    while (keep > 0 && extents_[keep - 1].off >= bytes) --keep;
+    bool contiguous = keep < extents_.size();
+    for (size_t i = keep + 1; contiguous && i < extents_.size(); ++i)
+        if (extents_[i].off != extents_[i - 1].off + extents_[i - 1].bytes) contiguous = false;
+    if (contiguous) {
+        const uint64_t unmap_off = extents_[keep].off;
+        const uint64_t unmap_end = extents_.back().off + extents_.back().bytes;
+        if (!vmm::unmap_only(base_ + unmap_off, unmap_end - unmap_off)) {
+            unusable_ = true;
+            return;
         }
-        extents_.pop_back();
+        for (size_t i = extents_.size(); i-- > keep;) {
+            Extent& e = extents_[i];
+            if (e.shared) e.shared.reset();
+            else if (reservoir_) reservoir_->give(e.handle);
+            else (void) vmm::release(e.handle);
+        }
+        extents_.resize(keep);
+    } else {
+        while (!extents_.empty() && extents_.back().off >= bytes) {
+            Extent& e = extents_.back();
+            if (e.shared) {
+                if (!vmm::unmap_only(base_ + e.off, e.bytes)) {
+                    unusable_ = true;
+                    break;
+                }
+                e.shared.reset();
+            } else {
+                if (reservoir_ ? !vmm::unmap_only(base_ + e.off, e.bytes) : !vmm::unmap(base_ + e.off, e.bytes, e.handle)) {
+                    unusable_ = true;
+                    break;
+                }
+                if (reservoir_) reservoir_->give(e.handle);
+            }
+            extents_.pop_back();
+        }
     }
     backed_ = std::min(backed_, extents_.empty() ? 0 : extents_.back().off + extents_.back().bytes);
     shared_bytes_ = std::min(shared_bytes_, backed_);

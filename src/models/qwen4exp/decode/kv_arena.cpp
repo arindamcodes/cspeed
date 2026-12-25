@@ -1,6 +1,7 @@
 // src/models/qwen4exp/decode/kv_arena.cpp - the elastic KV pools.  Read the header first.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/vmm.hpp"   // only what the layout rounds to: the ranges are core::ElasticArray
 
@@ -108,6 +109,132 @@ bool KvArena::has_shared() const {
     for (const Array& a : arrays_)
         if (a.range && a.range->has_shared()) return true;
     return false;
+}
+
+KvArena::PinnedPrefix::PinnedPrefix(PinnedPrefix&& o) noexcept
+    : positions(o.positions), page_cells(o.page_cells), arrays(std::move(o.arrays)), pinned_vram_bytes(o.pinned_vram_bytes) {
+    o.positions = 0;
+    o.page_cells = 0;
+    o.pinned_vram_bytes = 0;
+}
+
+KvArena::PinnedPrefix& KvArena::PinnedPrefix::operator=(PinnedPrefix&& o) noexcept {
+    if (this != &o) {
+        release();
+        positions = o.positions;
+        page_cells = o.page_cells;
+        arrays = std::move(o.arrays);
+        pinned_vram_bytes = o.pinned_vram_bytes;
+        o.positions = 0;
+        o.page_cells = 0;
+        o.pinned_vram_bytes = 0;
+    }
+    return *this;
+}
+
+KvArena::PinnedPrefix::~PinnedPrefix() { release(); }
+
+void KvArena::PinnedPrefix::release() {
+    for (PinnedArray& pa : arrays) {
+        if (pa.tail_dev != nullptr) {
+            const OnDevice on(pa.device);
+            (void) cudaFree(pa.tail_dev);
+            pa.tail_dev = nullptr;
+        }
+        pa.extents.clear();
+    }
+    arrays.clear();
+    positions = 0;
+    page_cells = 0;
+    pinned_vram_bytes = 0;
+}
+
+bool KvArena::pin_prefix(int64_t positions, PinnedPrefix& out, std::string& err) {
+    out.release();
+    if (flat_ || ring_ || arrays_.empty() || page_cells_ <= 0 || positions < page_cells_) return false;
+    int dev = -1;
+    (void) cudaGetDevice(&dev);
+    const int64_t whole_pages = positions / page_cells_;
+    const int64_t pages = std::min<int64_t>(pages_, (positions + page_cells_ - 1) / page_cells_);
+    out.positions = positions;
+    out.page_cells = page_cells_;
+    out.arrays.resize(arrays_.size());
+    uint64_t total_vram = 0;
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        Array& a = arrays_[i];
+        if (!a.contents.empty() || !a.range) { out.release(); return false; }
+        PinnedArray& pa = out.arrays[i];
+        pa.page_bytes = a.page_bytes;
+        pa.tail_bytes_cfg = a.tail_bytes;
+        pa.device = dev;
+        const uint64_t limit_bytes = (uint64_t) whole_pages * a.page_bytes;
+        pa.shared_bytes = a.range->pin_prefix(limit_bytes, pa.extents, err);
+        if (!err.empty()) { out.release(); return false; }
+        total_vram += pa.shared_bytes;
+        const uint64_t want = (uint64_t) pages * a.page_bytes + a.tail_bytes;
+        const uint64_t end = std::min<uint64_t>(want, a.mapped());
+        if (end > pa.shared_bytes) {
+            pa.tail_copy_bytes = end - pa.shared_bytes;
+            if (cudaMalloc(&pa.tail_dev, (size_t) pa.tail_copy_bytes) != cudaSuccess ||
+                cudaMemcpyAsync(pa.tail_dev, a.range->data() + pa.shared_bytes, (size_t) pa.tail_copy_bytes,
+                                cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                err = std::string("KvArena::pin_prefix tail copy: ") + cudaGetErrorString(cudaGetLastError());
+                out.release();
+                return false;
+            }
+            total_vram += pa.tail_copy_bytes;
+        }
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        err = std::string("KvArena::pin_prefix sync: ") + cudaGetErrorString(cudaGetLastError());
+        out.release();
+        return false;
+    }
+    out.pinned_vram_bytes = total_vram;
+    return true;
+}
+
+bool KvArena::attach_pinned_prefix(const PinnedPrefix& in, std::string& err) {
+    if (flat_ || ring_ || arrays_.size() != in.arrays.size() || arrays_.empty() || page_cells_ != in.page_cells)
+        return false;
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        Array& a = arrays_[i];
+        const PinnedArray& pa = in.arrays[i];
+        if (a.page_bytes != pa.page_bytes || a.tail_bytes != pa.tail_bytes_cfg || !a.contents.empty() || !a.range)
+            return false;
+        if (!pa.extents.empty()) {
+            const uint64_t got = a.range->attach_pinned(pa.extents, reservoir_, err);
+            if (got != pa.shared_bytes) return false;
+        } else {
+            a.range->trim(0, reservoir_);
+        }
+        sync_extents(a);
+    }
+    recount();
+    return true;
+}
+
+bool KvArena::copy_pinned_tail(const PinnedPrefix& in, std::string& err) {
+    if (arrays_.size() != in.arrays.size() || arrays_.empty()) {
+        err = "KvArena::copy_pinned_tail: incompatible arenas";
+        return false;
+    }
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        const Array& a = arrays_[i];
+        const PinnedArray& pa = in.arrays[i];
+        if (pa.tail_copy_bytes == 0 || pa.tail_dev == nullptr) continue;
+        if (pa.shared_bytes + pa.tail_copy_bytes > a.mapped()) {
+            err = "KvArena::copy_pinned_tail: target arena under-backed";
+            return false;
+        }
+        const cudaError_t e = cudaMemcpyAsync(a.range->data() + pa.shared_bytes, pa.tail_dev,
+                                              (size_t) pa.tail_copy_bytes, cudaMemcpyDeviceToDevice);
+        if (e != cudaSuccess) {
+            err = std::string("KvArena::copy_pinned_tail: ") + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    return true;
 }
 
 bool KvArena::share_prefix_from(KvArena& src, int64_t positions, std::string& err) {

@@ -428,12 +428,11 @@ bool Engine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& k
 bool Engine::slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e) {
     solo_leave(e);
     if (!pipe_land(e) || !commit_settle(e)) return false;   // as slot_running_state: an open commit writes the indexer's rows
-    const int64_t prev_cells = basalt::core::session_kv_cells(stage_state(0, b));
     if (!slot_prepare_write(b, 0, e, /*reback=*/false)) return false;
     size_t layers = 0;
     for (size_t k = 0; k <= stages.size(); ++k) layers += (size_t) stage_state(k, b).qsa_alloc;
     if (kv.size() != layers + (draft_cells() ? 1 : 0)) { e = "cells of another layout"; return false; }
-    if (const Result r = slot_kv_back(b, std::max(positions, prev_cells)); !r.ok()) {   // the cells come in where the slot backs them
+    if (const Result r = slot_kv_back(b, positions); !r.ok()) {   // the cells come in where the slot backs them
         e = r.message;
         return false;
     }
@@ -472,7 +471,7 @@ bool Engine::slot_copy_cells(int from, int to, int64_t positions, std::string& e
     if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("copying cells", e))
         return false;
     // Hardware CUDA VMM zero-copy prefix sharing: alias immutable prefix extents from `from` into `to` read-only
-    // (0 extra physical VRAM), then back only the partial boundary extent and any cells `to` had already reserved.
+    // (0 extra physical VRAM), then back only the partial boundary extent and copy the short tail linearly.
     const int64_t prev_cells = basalt::core::session_kv_cells(stage_state(0, to));
     std::vector<bool> vmm_shared(stages.size() + 1, false);
     if (kv_floor > 0 && positions >= 4096) {
@@ -496,7 +495,7 @@ bool Engine::slot_copy_cells(int from, int to, int64_t positions, std::string& e
     } else if (!slot_prepare_write(to, 0, e, /*reback=*/false)) {
         return false;
     }
-    if (const Result r = slot_kv_back(to, std::max(positions, prev_cells)); !r.ok()) {   // the cells come in where the slot backs them
+    if (const Result r = slot_kv_back(to, positions); !r.ok()) {   // the cells come in where the slot backs them
         e = r.message;
         return false;
     }
@@ -517,6 +516,200 @@ bool Engine::slot_copy_cells(int from, int to, int64_t positions, std::string& e
     }
     if (!cards_idle("copying cells", e)) return false;
     if (df_on) dflash2.forget_before(to, positions);
+    return true;
+}
+
+// ---- VRAM-resident VMM Root Prefix Cache (pins immutable experience roots in VRAM for <1ms zero-copy attach)
+
+Engine::VramPrefixStage& Engine::VramPrefixStage::operator=(VramPrefixStage&& o) noexcept {
+    if (this != &o) {
+        release();
+        kv = std::move(o.kv);
+        running_dev = o.running_dev;
+        running_bytes = o.running_bytes;
+        device = o.device;
+        o.running_dev = nullptr;
+        o.running_bytes = 0;
+    }
+    return *this;
+}
+
+Engine::VramPrefixStage::~VramPrefixStage() { release(); }
+
+void Engine::VramPrefixStage::release() {
+    if (running_dev != nullptr) {
+        const basalt::core::OnDevice on(device);
+        (void) cudaFree(running_dev);
+        running_dev = nullptr;
+        running_bytes = 0;
+    }
+    kv.release();
+}
+
+bool Engine::vram_prefix_enabled() const {
+    return kv_floor > 0 && o.batch > 1 && !draft_cells();
+}
+
+void Engine::vram_prefix_clear() {
+    vram_prefixes_.clear();
+    vram_prefix_bytes_ = 0;
+}
+
+int64_t Engine::vram_prefix_match(const int32_t* tokens, int64_t n_tokens) {
+    if (!vram_prefix_enabled() || tokens == nullptr || n_tokens < 1024 || vram_prefixes_.empty()) return 0;
+    int64_t best = 0;
+    for (const VramPrefixEntry& e : vram_prefixes_) {
+        if (e.positions <= best || e.positions > n_tokens) continue;
+        if (std::memcmp(e.ids.data(), tokens, (size_t) e.positions * sizeof(int32_t)) == 0) best = e.positions;
+    }
+    return best;
+}
+
+void Engine::slot_vram_prefix_pin(int b, const int32_t* tokens, int64_t positions) {
+    if (!vram_prefix_enabled() || tokens == nullptr || positions < 1024) return;
+    for (VramPrefixEntry& e : vram_prefixes_) {
+        if (e.positions == positions && std::memcmp(e.ids.data(), tokens, (size_t) positions * sizeof(int32_t)) == 0) {
+            e.last_used = ++vram_prefix_clock_;
+            return;
+        }
+    }
+    std::string e;
+    solo_leave(e);
+    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) ||
+        !cards_idle("pinning VRAM root prefix", e))
+        return;
+    const auto t0 = Clock::now();
+    VramPrefixEntry entry;
+    entry.ids.assign(tokens, tokens + positions);
+    entry.positions = positions;
+    const basalt::core::SessionState& u0 = slot_state(b);
+    entry.ple_prev[0] = u0.ple_prev[0];
+    entry.ple_prev[1] = u0.ple_prev[1];
+    entry.ple_token = u0.ple_token;
+    entry.stages.resize(stages.size() + 1);
+    uint64_t total_vram = 0;
+    for (size_t k = 0; k <= stages.size(); ++k) {
+        const int dev = k == 0 ? 0 : stages[k - 1]->dev;
+        const basalt::core::OnDevice on(dev);
+        basalt::core::SessionState& u = stage_state(k, b);
+        if (u.kv_group == nullptr || u.kv_group->flat()) return;
+        VramPrefixStage& st = entry.stages[k];
+        st.device = dev;
+        if (!u.kv_group->pin_prefix(positions, st.kv, e)) {
+            if (!e.empty()) basalt::log::warn("basalt vmm-cache", "pin_prefix failed: %s", e.c_str());
+            return;
+        }
+        total_vram += st.kv.pinned_vram_bytes;
+        std::vector<basalt::core::DeviceRegion> regs;
+        if (!stage_regions(k, b, regs, e)) return;
+        const size_t rbytes = basalt::core::RunningState::sum(regs);
+        if (rbytes > 0) {
+            if (cudaMalloc(&st.running_dev, rbytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return;
+            }
+            st.running_bytes = rbytes;
+            size_t off = 0;
+            for (const auto& r : regs) {
+                if (r.bytes == 0) continue;
+                if (cudaMemcpyAsync(static_cast<uint8_t*>(st.running_dev) + off, r.dev, r.bytes,
+                                    cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return;
+                }
+                off += r.bytes;
+            }
+            total_vram += rbytes;
+        }
+    }
+    if (!cards_idle("pinning VRAM root prefix", e)) return;
+    if (total_vram > kVramPrefixMaxBytes) return;
+    while (!vram_prefixes_.empty() &&
+           (vram_prefixes_.size() >= kVramPrefixMaxEntries || vram_prefix_bytes_ + total_vram > kVramPrefixMaxBytes)) {
+        size_t victim = 0;
+        for (size_t i = 1; i < vram_prefixes_.size(); ++i)
+            if (vram_prefixes_[i].last_used < vram_prefixes_[victim].last_used) victim = i;
+        vram_prefix_bytes_ = vram_prefix_bytes_ > vram_prefixes_[victim].vram_bytes
+            ? vram_prefix_bytes_ - vram_prefixes_[victim].vram_bytes : 0;
+        vram_prefixes_.erase(vram_prefixes_.begin() + (std::ptrdiff_t) victim);
+    }
+    entry.vram_bytes = total_vram;
+    entry.last_used = ++vram_prefix_clock_;
+    vram_prefix_bytes_ += total_vram;
+    vram_prefixes_.push_back(std::move(entry));
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    basalt::log::info("basalt vmm-cache", "pinned VRAM root prefix (%lld tokens, %.1f MiB) in %.2f ms (cached=%zu, total=%.1f MiB)",
+                      (long long) positions, (double) total_vram / 1048576.0, ms,
+                      vram_prefixes_.size(), (double) vram_prefix_bytes_ / 1048576.0);
+}
+
+bool Engine::slot_vram_prefix_restore(int b, const int32_t* tokens, int64_t positions, std::string& e) {
+    VramPrefixEntry* found = nullptr;
+    for (VramPrefixEntry& ent : vram_prefixes_) {
+        if (ent.positions == positions && std::memcmp(ent.ids.data(), tokens, (size_t) positions * sizeof(int32_t)) == 0) {
+            found = &ent;
+            break;
+        }
+    }
+    if (found == nullptr) { e = "VRAM root prefix no longer cached"; return false; }
+    found->last_used = ++vram_prefix_clock_;
+    solo_leave(e);
+    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) ||
+        !cards_idle("attaching VRAM root prefix", e))
+        return false;
+    if (basalt::core::session_kv_cells(stage_state(0, b)) == 0) {
+        if (const Result r = slot_kv_back(b, 1); !r.ok()) {
+            e = r.message;
+            return false;
+        }
+    }
+    for (size_t k = 0; k <= stages.size(); ++k) {
+        const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+        basalt::core::SessionState& t = stage_state(k, b);
+        if (t.kv_group == nullptr || !t.kv_group->attach_pinned_prefix(found->stages[k].kv, e)) return false;
+    }
+    if (const Result r = slot_kv_back(b, positions); !r.ok()) {
+        e = r.message;
+        return false;
+    }
+    const size_t row = (size_t) positions / (size_t) basalt::kernels::qsa_real_shapes().idx_block;
+    for (size_t k = 0; k <= stages.size(); ++k) {
+        const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+        basalt::core::SessionState& t = stage_state(k, b);
+        const VramPrefixStage& st = found->stages[k];
+        if (!t.kv_group->copy_pinned_tail(st.kv, e)) return false;
+        std::vector<basalt::core::DeviceRegion> regs;
+        if (!stage_regions(k, b, regs, e)) return false;
+        size_t off = 0;
+        for (const auto& r : regs) {
+            if (r.bytes == 0) continue;
+            if (off + r.bytes > st.running_bytes) { e = "VRAM root running state size mismatch"; return false; }
+            if (cudaMemcpyAsync(r.dev, static_cast<const uint8_t*>(st.running_dev) + off, r.bytes,
+                                cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                e = std::string("VRAM root running state restore: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            off += r.bytes;
+        }
+        basalt::core::ConversationStateSizes z;
+        if (!basalt::core::conversation_session_sizes(g, t, z, e)) return false;
+        for (int64_t j = 0; z.dead > 0 && j < t.qsa_alloc; ++j) {
+            const basalt::core::QsaState& qs = t.qsa_states[t.qsa_ord0 + j];
+            if (cudaMemcpyAsync(qs.idx_pooled + row * (size_t) qs.idx_pooled_stride, qs.idx_dead, z.dead,
+                                cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                e = std::string("VRAM root idx_dead restore: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+    }
+    basalt::core::SessionState& u0 = slot_state(b);
+    u0.ple_prev[0] = found->ple_prev[0];
+    u0.ple_prev[1] = found->ple_prev[1];
+    u0.ple_token = found->ple_token;
+    if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
+    slot_set_history(b, tokens, positions);
+    if (!cards_idle("attaching VRAM root prefix", e)) return false;
+    if (df_on) dflash2.forget_before(b, positions);
     return true;
 }
 
@@ -548,12 +741,11 @@ bool Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::Conv
                                         basalt::core::ConversationKvRead& kv, int64_t positions, std::string& e) {
     solo_leave(e);
     if (!pipe_land(e) || !commit_settle(e)) return false;   // as slot_restore_cells
-    const int64_t prev_cells = basalt::core::session_kv_cells(stage_state(0, b));
     if (!slot_prepare_write(b, 0, e, /*reback=*/false)) return false;
     basalt::core::SessionState& u = slot_state(b);
     const size_t layers = (size_t) u.qsa_alloc + (draft_cells() ? 1 : 0);
     if (shapes.size() != layers || kv.layers() != layers) { e = "cells of another layout"; return false; }
-    if (const Result r = slot_kv_back(b, std::max(positions, prev_cells)); !r.ok()) {
+    if (const Result r = slot_kv_back(b, positions); !r.ok()) {
         e = r.message;
         return false;
     }

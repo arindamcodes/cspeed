@@ -81,6 +81,10 @@ public:
     bool copies_cells() const override;
     bool can_copy_cells_from(const basalt::model::ModelSession& from, int64_t positions) const override;
     basalt::model::Result copy_cells_from(basalt::model::ModelSession& from, int64_t positions) override;
+    bool vram_prefix_enabled() const override;
+    int64_t vram_prefix_match(const int32_t* tokens, int64_t n_tokens) override;
+    basalt::model::Result vram_prefix_restore(const int32_t* tokens, int64_t prefix_tokens) override;
+    void vram_prefix_pin(const int32_t* tokens, int64_t n_tokens) override;
     bool streams_cells() const override;
     basalt::model::Result cells_source(std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions) override;
     basalt::model::Result restore_cells_read(const std::vector<basalt::core::ConversationKv>& shapes,

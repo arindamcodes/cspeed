@@ -206,10 +206,14 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
     if (ram_on) {
         const auto cover = conversations->covers_park(live, live_imgs, checks, cvec_cached);
-        // Under multi-slot batch serving, if the outgoing 1-turn conversation only extends a shared system-prompt
-        // root checkpoint by a short tail (< 512 tokens) and that root is already parked in RAM, skip parking a
+        // Under multi-slot batch serving, if the outgoing 1-turn conversation only extends a pinned VRAM root
+        // or an already-parked system-prompt root checkpoint by a short tail (< 512 tokens), skip parking a
         // redundant multi-hundred-MiB duplicate copy (multi-turn / unique-context users >= 512 tokens still park).
         if (!cover && o.batch > 1 && live_imgs.empty()) {
+            if (session().vram_prefix_enabled() && live.size() >= 1024) {
+                const int64_t vm = session().vram_prefix_match(live.data(), (int64_t) live.size());
+                if (vm >= 1024 && (int64_t) live.size() - vm < 512) return true;
+            }
             const ConvCheckpoint* root_ck = nullptr;
             for (const ConvCheckpoint& c : checks)
                 if (c.source == ConvCheckpoint::kRoot && (!root_ck || c.ids.size() > root_ck->ids.size())) root_ck = &c;
@@ -436,6 +440,8 @@ bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, co
         return true;
     }
     keep_check(std::move(c));
+    if (session().vram_prefix_enabled() && req_imgs.empty() && to >= 1024 && source == ConvCheckpoint::kRoot)
+        session().vram_prefix_pin(ids.data(), to);
     if (session().paged_kv_enabled() && req_imgs.empty() && to >= 32)
         session().paged_prefix_commit(ids.data(), to);
     return true;

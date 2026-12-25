@@ -146,6 +146,18 @@ public:
         if (slot >= 0 && (size_t) slot < sessions_.size())
             sessions_[(size_t) slot]->paged_prefix_commit(tokens, n_tokens);
     }
+    bool vram_prefix_enabled() const override { return !sessions_.empty() && sessions_[0]->vram_prefix_enabled(); }
+    int64_t vram_prefix_match(const int32_t* tokens, int64_t n_tokens) override {
+        return session().vram_prefix_match(tokens, n_tokens);
+    }
+    bool vram_prefix_restore(const int32_t* tokens, int64_t prefix_tokens, std::string& e) override {
+        const basalt::model::Result r = session().vram_prefix_restore(tokens, prefix_tokens);
+        if (!r.ok()) { e = r.message; return false; }
+        return true;
+    }
+    void vram_prefix_pin(const int32_t* tokens, int64_t n_tokens) override {
+        session().vram_prefix_pin(tokens, n_tokens);
+    }
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
     bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt);

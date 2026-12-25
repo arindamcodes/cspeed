@@ -96,6 +96,7 @@ protected:
     int slot_source{};
     int64_t slot_tokens{};
     int64_t paged_tokens{};
+    int64_t vram_prefix_tokens{};
     bool resumed_partial{};
     bool resumed_from0{};
     int64_t resumed_chunk{};

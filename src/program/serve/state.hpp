@@ -191,6 +191,10 @@ public:
     virtual bool paged_prefix_restore(const int32_t*, int64_t, std::string&) { return false; }
     virtual void paged_prefix_commit(const int32_t*, int64_t) {}
     virtual void paged_prefix_commit_slot(int, const int32_t*, int64_t) {}
+    virtual bool vram_prefix_enabled() const { return false; }
+    virtual int64_t vram_prefix_match(const int32_t*, int64_t) { return 0; }
+    virtual bool vram_prefix_restore(const int32_t*, int64_t, std::string&) { return false; }
+    virtual void vram_prefix_pin(const int32_t*, int64_t) {}
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
     virtual void enc_command(const std::string& cmd) = 0;
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;

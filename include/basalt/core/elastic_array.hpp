@@ -60,14 +60,28 @@ public:
     /// The array is one whole allocation (no virtual memory management): backed and zeroed from open, never trimmed.
     bool plain() const { return plain_; }
 
-private:
-    bool ensure_paged(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir& reservoir);
+    /// Shared ownership of a physical VMM allocation handle aliased RO across multiple ElasticArrays.
     struct SharedHandle {
         unsigned long long handle = 0;
         KvReservoir* reservoir = nullptr;
         int device = -1;
         ~SharedHandle();
     };
+    /// One pinned RO VMM extent that can outlive the source slot and be re-attached to any target slot.
+    struct PinnedExtent {
+        uint64_t off = 0;
+        uint64_t bytes = 0;
+        unsigned long long handle = 0;
+        std::shared_ptr<SharedHandle> shared;
+    };
+    /// Pins whole prefix extents within `[0, limit_bytes)` read-only on this array and returns their ref-counted
+    /// handles in `out`. Returns the pinned byte length (0 if unsupported or no whole extent fits).
+    uint64_t pin_prefix(uint64_t limit_bytes, std::vector<PinnedExtent>& out, std::string& err);
+    /// Unmaps this array and attaches `pinned` extents read-only in one batched `set_access` call.
+    uint64_t attach_pinned(const std::vector<PinnedExtent>& pinned, KvReservoir* reservoir, std::string& err);
+
+private:
+    bool ensure_paged(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir& reservoir);
     struct Extent {
         uint64_t off = 0, bytes = 0;
         unsigned long long handle = 0;

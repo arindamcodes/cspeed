@@ -75,6 +75,33 @@ public:
     uint64_t grow_bytes(int64_t cells) const;
     /// True if any array currently has read-only shared VMM prefix extents.
     bool has_shared() const;
+    /// VRAM-resident snapshot of an immutable prefix (ref-counted RO VMM handles + sub-granule boundary tail).
+    struct PinnedArray {
+        uint64_t page_bytes = 0;
+        uint64_t tail_bytes_cfg = 0;
+        uint64_t shared_bytes = 0;
+        std::vector<ElasticArray::PinnedExtent> extents;
+        void* tail_dev = nullptr;
+        uint64_t tail_copy_bytes = 0;
+        int device = -1;
+    };
+    struct PinnedPrefix {
+        int64_t positions = 0;
+        int64_t page_cells = 0;
+        std::vector<PinnedArray> arrays;
+        uint64_t pinned_vram_bytes = 0;
+        PinnedPrefix() = default;
+        PinnedPrefix(PinnedPrefix&& o) noexcept;
+        PinnedPrefix& operator=(PinnedPrefix&& o) noexcept;
+        PinnedPrefix(const PinnedPrefix&) = delete;
+        PinnedPrefix& operator=(const PinnedPrefix&) = delete;
+        ~PinnedPrefix();
+        void release();
+    };
+    bool pin_prefix(int64_t positions, PinnedPrefix& out, std::string& err);
+    bool attach_pinned_prefix(const PinnedPrefix& in, std::string& err);
+    bool copy_pinned_tail(const PinnedPrefix& in, std::string& err);
+
     /// Zero-copy map immutable VMM extents strictly below `positions` from `src` into this arena.
     /// Returns true if zero-copy sharing is active on this arena.
     bool share_prefix_from(KvArena& src, int64_t positions, std::string& err);

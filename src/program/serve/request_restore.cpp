@@ -217,6 +217,19 @@ Flow Request::restore() {
             }
         }
     }
+    vram_prefix_tokens = 0;
+    if (runtime_.vram_prefix_enabled() && runtime_.req_imgs.empty() && want_cvec == runtime_.cvec_cached) {
+        const int64_t max_prefix = n > 1 ? n - 1 : 0;
+        if (max_prefix >= 1024) {
+            const int64_t vm = runtime_.vram_prefix_match(ids32.data(), max_prefix);
+            if (vm > resume && vm >= slot_tokens && vm >= paged_tokens) {
+                vram_prefix_tokens = vm;
+                slot_source = -1;
+                slot_tokens = 0;
+                paged_tokens = 0;
+            }
+        }
+    }
     parked = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
 
     in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match or the disk's
@@ -225,7 +238,7 @@ Flow Request::restore() {
     // RAM guard's wait below (the read takes RAM)
     on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
                        : basalt::core::ConversationStore::Match{};
-    const int64_t best_live = std::max({resume, slot_tokens, paged_tokens});
+    const int64_t best_live = std::max({resume, slot_tokens, paged_tokens, vram_prefix_tokens});
     from_disk = on_disk.tokens > std::max(best_live, parked.tokens);
     incoming_lent = false;
     if (!from_disk && parked.tokens > best_live) {
@@ -357,7 +370,7 @@ Flow Request::restore() {
         }
         if (!incoming) {   // not read: the RAM tier's match, when the shed left one
             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
-            if (again.tokens > std::max(resume, slot_tokens)) {
+            if (again.tokens > std::max({resume, slot_tokens, paged_tokens, vram_prefix_tokens})) {
                 incoming_lent = runtime_.conversations->shares_start_only(again);
                 runtime_.conversations->note_hit(again.index);
                 incoming.emplace(runtime_.conversations->take(again.index));
@@ -366,9 +379,9 @@ Flow Request::restore() {
             }
         }
     }
-    if (incoming) { slot_source = -1; paged_tokens = 0; }
+    if (incoming) { slot_source = -1; paged_tokens = 0; vram_prefix_tokens = 0; }
     // a read that gave way in this slot, the same request again: on with it as if it had not stopped
-    if (own_partial && from_live && !incoming && slot_source < 0) {
+    if (own_partial && from_live && !incoming && slot_source < 0 && vram_prefix_tokens == 0) {
         resumed_partial = true;
         resumed_from0 = own_partial_from0;
         resumed_chunk = own_partial_chunk;
@@ -383,12 +396,35 @@ Flow Request::restore() {
     const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->cvec == runtime_.cvec_cached &&
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
     // slot_ck stays valid: the ckd_finish at the read's start drained every save, none starts before here, a failed one leaves every chain
-    if (!skip_untiered && (!from_live || incoming || slot_source >= 0 || paged_tokens > 0) &&
-        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 || paged_tokens > 0 ? 0 : resume)) {
+    const bool replacing_live = incoming || slot_source >= 0 || paged_tokens > 0 || vram_prefix_tokens > 0;
+    if (!skip_untiered && (!from_live || replacing_live) &&
+        !runtime_.park_current(incoming ? incoming->bytes() : 0, replacing_live ? 0 : resume)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
-    if (paged_tokens > 0) {
+    if (vram_prefix_tokens > 0) {
+        const auto t0 = Clock::now();
+        if (!runtime_.vram_prefix_restore(ids32.data(), vram_prefix_tokens, runtime_.err)) {
+            basalt::log::warn("basalt vmm-cache", "VRAM root prefix restore of %lld tokens failed (%s); reading from start",
+                              (long long) vram_prefix_tokens, runtime_.err.c_str());
+            runtime_.err.clear();
+            runtime_.live.clear();
+            runtime_.live_imgs.clear();
+            runtime_.checks.clear();
+            resume = 0;
+            from_live = false;
+        } else {
+            runtime_.checks.clear();
+            runtime_.conversations->limit_reuse(0);
+            runtime_.live.assign(ids32.begin(), ids32.begin() + vram_prefix_tokens);
+            runtime_.live_imgs.clear();
+            resume = vram_prefix_tokens;
+            from_live = true;
+            basalt::log::info("basalt vmm-cache", "VRAM root prefix hit: %lld/%lld tokens attached zero-copy in %.2f ms",
+                              (long long) vram_prefix_tokens, (long long) n,
+                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        }
+    } else if (paged_tokens > 0) {
         const auto t0 = Clock::now();
         if (!runtime_.paged_prefix_restore(ids32.data(), paged_tokens, runtime_.err)) {
             basalt::log::warn("basalt paged-kv", "radix prefix restore of %lld tokens failed (%s); reading from start",

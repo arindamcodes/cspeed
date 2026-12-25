@@ -640,6 +640,23 @@ Result Session::copy_cells_from(basalt::model::ModelSession& from, int64_t posit
     return {};
 }
 
+bool Session::vram_prefix_enabled() const { return e_.vram_prefix_enabled(); }
+
+int64_t Session::vram_prefix_match(const int32_t* tokens, int64_t n_tokens) {
+    return e_.vram_prefix_match(tokens, n_tokens);
+}
+
+Result Session::vram_prefix_restore(const int32_t* tokens, int64_t prefix_tokens) {
+    clear_drawn();
+    std::string err;
+    if (!e_.slot_vram_prefix_restore(b_, tokens, prefix_tokens, err)) return {Status::Error, err};
+    return {};
+}
+
+void Session::vram_prefix_pin(const int32_t* tokens, int64_t n_tokens) {
+    e_.slot_vram_prefix_pin(b_, tokens, n_tokens);
+}
+
 // a layer split's later stages hold cells these do not reach
 bool Session::streams_cells() const { return e_.n_stages <= 1; }
 
