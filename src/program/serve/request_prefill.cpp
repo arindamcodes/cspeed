@@ -104,7 +104,13 @@ Flow Request::read_prompt() {
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
-    const int64_t paged_tail = (runtime_.paged_kv_enabled() && runtime_.req_imgs.empty() && (n - 1) >= 32)
+    const bool defer_short_paged = runtime_.paged_kv_enabled() && runtime_.req_imgs.empty() && ppl == nullptr &&
+                                   !resumed_partial &&
+                                   (batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0)) &&
+                                   root_at <= at && media_prefix_at <= at && media_at <= at &&
+                                   (n - 1) > at && (n - 1) - at <= kWindowReadMax;
+    if (defer_short_paged) turn_at = -1;
+    const int64_t paged_tail = (!defer_short_paged && runtime_.paged_kv_enabled() && runtime_.req_imgs.empty() && (n - 1) >= 32)
                                    ? ((n - 1) / 32) * 32
                                    : -1;
     for (const int64_t to : {root_at, media_prefix_at, media_at, turn_at, paged_tail, n - 1}) {

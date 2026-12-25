@@ -7,7 +7,7 @@
 #   MODEL_PATH          (default: <repo>/models/Inkling-2-Mini-NVFP4-MX8.basalt)
 #   MODEL_ALIAS         (default: cogitx-slm-moe) OpenAI model ID exposed at /v1/models
 #   KV_FORMAT           (default: fp8)          KV cache precision: fp8 | nvfp4 | int8 | fp16
-#   MAX_CONTEXT         (default: 32768)        Max context length per sequence
+#   MAX_CONTEXT         (default: 131072)       Max context length per sequence (128K)
 #   MAX_RUNNING         (default: 16)           Max concurrent active sequences
 #   MAX_QUEUE           (default: 64)           Max queued HTTP requests
 #   PAGED_KV            (default: true)         Enable Modular MAX-style PagedKVCacheManager + Cascade
@@ -35,7 +35,7 @@ PORT="${PORT:-8000}"
 HOST="${HOST:-127.0.0.1}"
 MODEL_ALIAS="${MODEL_ALIAS:-cogitx-slm-moe}"
 KV_FORMAT="${KV_FORMAT:-fp8}"
-MAX_CONTEXT="${MAX_CONTEXT:-32768}"
+MAX_CONTEXT="${MAX_CONTEXT:-131072}"
 MAX_RUNNING="${MAX_RUNNING:-16}"
 MAX_QUEUE="${MAX_QUEUE:-64}"
 PAGED_KV="${PAGED_KV:-true}"
@@ -43,6 +43,7 @@ PAGED_KV_EVICTION="${PAGED_KV_EVICTION:-lru}"
 PAGED_KV_BLOCKS="${PAGED_KV_BLOCKS:-0}"
 PAGED_KV_SNAPSHOT_MIB="${PAGED_KV_SNAPSHOT_MIB:-0}"
 REASONING_EFFORT="${REASONING_EFFORT:-none}"
+ANSWER_ROOM="${ANSWER_ROOM:-}"
 GPU_INDEX="${GPU_INDEX:-0}"
 VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-2048}"
 RAM_RESERVE_MIB="${RAM_RESERVE_MIB:-2048}"
@@ -81,7 +82,7 @@ if [[ -z "${PYTHON_BIN:-}" ]]; then
     fi
 fi
 
-export MODEL_PATH MODEL_ALIAS GPU_INDEX KV_FORMAT MAX_CONTEXT MAX_RUNNING REASONING_EFFORT
+export MODEL_PATH MODEL_ALIAS GPU_INDEX KV_FORMAT MAX_CONTEXT MAX_RUNNING REASONING_EFFORT ANSWER_ROOM
 export VRAM_RESERVE_MIB RAM_RESERVE_MIB PAGED_KV PAGED_KV_EVICTION PAGED_KV_BLOCKS PAGED_KV_SNAPSHOT_MIB HOST PORT MAX_QUEUE API_KEY
 # Re-run config writer with exported env vars
 python3 - "${CONFIG_OUT}" <<'PYEOF'
@@ -111,6 +112,9 @@ if blocks > 0:
 snap_mib = int(os.environ["PAGED_KV_SNAPSHOT_MIB"])
 if snap_mib > 0:
     model_entry["paged-kv-snapshot-mib"] = snap_mib
+if os.environ.get("ANSWER_ROOM"):
+    ar = os.environ["ANSWER_ROOM"].strip()
+    model_entry["answer-room"] = int(ar) if ar.isdigit() else ar
 
 server_cfg = {
     "host": os.environ["HOST"],

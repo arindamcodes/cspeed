@@ -378,9 +378,11 @@ void test_resident_chat_linear_snapshot_pruning() {
     mgr.commit_prefix(0, shared.data(), 16, &root_snap);
     mgr.release_sequence(0);
 
-    std::vector<std::vector<int32_t>> user_toks(64, shared);
+    std::vector<std::vector<int32_t>> user_toks(140, shared);
+    check(mgr.has_snapshot(shared.data(), 16), "has_snapshot detects root snapshot");
+    check(!mgr.has_snapshot(shared.data(), 12), "has_snapshot false when no snapshot at offset");
     for (int turn = 1; turn <= 6; ++turn) {
-        for (int u = 0; u < 64; ++u) {
+        for (int u = 0; u < 140; ++u) {
             const int32_t seq_id = 100 + u;
             const int64_t prev_len = (int64_t) user_toks[(size_t) u].size();
             for (int k = 0; k < 4; ++k) user_toks[(size_t) u].push_back(100000 + u * 1000 + turn * 10 + k);
@@ -392,18 +394,19 @@ void test_resident_chat_linear_snapshot_pruning() {
             check(mgr.allocate_slots(seq_id, new_len, m.resumable_tokens, cow, bt), "grow resident turn");
             auto tip_snap = make_snap(new_len);
             mgr.commit_prefix(seq_id, user_toks[(size_t) u].data(), new_len, &tip_snap);
+            check(mgr.has_snapshot(user_toks[(size_t) u].data(), new_len), "has_snapshot true after commit");
             mgr.release_sequence(seq_id);
         }
     }
 
-    assert_invariants(mgr, "resident-64");
+    assert_invariants(mgr, "resident-140");
     auto st = mgr.stats();
-    check(st.boundary_snapshots == 65, "linear snapshot pruning keeps exactly 1 root + 64 user tips");
+    check(st.boundary_snapshots == 141, "linear snapshot pruning keeps exactly 1 root + 140 user tips");
     std::vector<int32_t> fresh = shared;
     fresh.push_back(999999); fresh.push_back(999998); fresh.push_back(999997); fresh.push_back(999996);
     auto mf = mgr.match_prefix(fresh.data(), (int64_t) fresh.size(), /*require_snapshot=*/true);
-    check(mf.resumable_tokens == 16, "65th user still gets full shared root snapshot hit");
-    std::printf("resident-64 test PASS: snapshots=%d (expected 65), blocks_cached=%d/%d\n",
+    check(mf.resumable_tokens == 16, "141st user still gets full shared root snapshot hit");
+    std::printf("resident-140 test PASS: snapshots=%d (expected 141), blocks_cached=%d/%d\n",
                 st.boundary_snapshots, st.cached_blocks, st.total_blocks);
 }
 }  // namespace

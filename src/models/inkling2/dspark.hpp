@@ -33,6 +33,8 @@
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/graph.hpp"
+#include "basalt/model/batch_driver.hpp"
 #include "basalt/core/elastic_array.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/model/adapter.hpp"
@@ -135,10 +137,10 @@ model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int
 
 /// The device bytes a session's drafter holds of its own (its rings and its steps' scratch; 0 without a drafter), the shared
 /// tap and its full layers' caches aside.
-uint64_t dspark_session_bytes(const Pack& pack);
+uint64_t dspark_session_bytes(const Pack& pack, bool paged_ring = false, bool int8 = false);
 /// The KV pool bytes the drafter's full layers of one session take at `positions` positions, each cache's allocation
 /// granules of `gran` bytes counted whole (0 for a drafter without per-position cells); `int8`: its full layers' int8 caches.
-uint64_t dspark_pool_bytes(const Pack& pack, int64_t positions, uint64_t gran, bool int8);
+uint64_t dspark_pool_bytes(const Pack& pack, int64_t positions, uint64_t gran, bool int8, bool paged_ring = false);
 /// The tap of `tap_rows` rows: the target's features of a call's rows, which every session's commit reads (one shared).
 uint64_t dspark_tap_bytes(int tap_rows);
 
@@ -157,7 +159,7 @@ public:
     /// nothing at start, growing with the target's (ensure).
     /// `int8`: the full layers' K and V by the int8 cache's quantization rule (with --kv int8), in the drafter's own dense layout; the rings stay fp16.
     bool init(const DsparkWeights* w, const Geometry& g, int64_t context, int tap_rows, float* tap, const std::string& dump,
-              bool int8, std::string& err);
+              bool int8, std::string& err, bool paged_ring = false);
     bool on() const { return w_ != nullptr || df2_ != nullptr; }
     bool dumping() const { return dump_ != nullptr; }
     /// The tap slot visit `visit` fills with its input rows, or -1.
@@ -228,6 +230,7 @@ private:
         uint16_t *k = nullptr, *v = nullptr;   ///< fp16 [cap][kv heads][head width], position p at cell p % cap
         basalt::kernels::KvInt8 q8;            ///< or the int8 cache (`q8.k` set; `k`, `v` null)
         int64_t cap = 0;
+        int64_t window = 0;                    ///< ring attention window (> 0 when ring is true)
         bool ring = false;
     };
     void* dev(size_t bytes, bool& ok);
@@ -305,7 +308,8 @@ class DsparkBatch {
 public:
     DsparkBatch();
     ~DsparkBatch();
-    bool init(const DsparkWeights* w, int max_sessions, int max_rows, int tap_rows, float* tap, int64_t context, std::string& err);
+    bool init(const DsparkWeights* w, int max_sessions, int max_rows, int tap_rows, float* tap, int64_t context, std::string& err,
+              bool paged_ring = false);
     bool on() const { return w_ != nullptr || df2_ != nullptr; }
     bool is_dflash2() const { return df2_ != nullptr; }
     void stage_commit(DsparkHook* const* hooks, int n_seg, void* stream);
@@ -320,9 +324,9 @@ private:
     const DsparkWeights* w_ = nullptr;
     std::unique_ptr<Dflash2Batch> df2_;
     std::vector<void*> allocs_, pinned_;
-    // the head's draft rows a pass holds: every slot at kBatchDrafts drafts, or kMaxDraftSessions at a whole block's
-    static constexpr int kBatchDrafts = 4;
-    int max_sessions_ = 0, max_all_sessions_ = 0, max_dr_rows_ = 0, max_rows_ = 0, tap_rows_ = 0;
+    // the head's draft rows a pass holds: 64 slots x 5 drafts = 320 (matches native_quantize_q8_1's 320-col limit)
+    static constexpr int kBatchDrafts = 5;
+    int max_sessions_ = 0, max_all_sessions_ = 0, max_dr_rows_ = 0, max_rows_ = 0, tap_rows_ = 0, chunk_rows_ = 64;
     int64_t att_cells_ = 0;
     float* tap_ = nullptr;
     // commit_batch scratch [max_rows]
@@ -330,9 +334,10 @@ private:
     void* c_act_ = nullptr;
     DsCommitSegsDev* c_segs_d_ = nullptr;   ///< [kDsMaxLayers] stable device-side commit cache pointers
     DsCommitSegsDev* c_segs_h_ = nullptr;   ///< pinned host staging mirror for c_segs_d_
-    // block chunk scratch: kChunkSlots * kDsBlock rows, whole blocks of 8 slots or shorter blocks of more
+    // block chunk scratch: wide single-pass batching (up to 320 rows = 64 slots x 5 rows in 1 pass)
     static constexpr int kChunkSlots = 8;
     static constexpr int kMaxDraftSessions = 16;
+    static constexpr int kMaxChunkRows = 320;
     float *x_ = nullptr, *h_ = nullptr, *q_ = nullptr, *kb_ = nullptr, *vb_ = nullptr, *qr_ = nullptr, *attn_ = nullptr;
     float* att_scr_ = nullptr;
     void *act_a_ = nullptr, *act_h_ = nullptr;
@@ -346,6 +351,9 @@ private:
     uint16_t* w1_row_ = nullptr;
     void* sync_stream_ = nullptr;
     bool synced_ = true;
+    model::GraphLru<core::CapturedGraph> draft_graphs_{32};
+    model::GraphLru<uint8_t> draft_seen_{64};
+    uint64_t draft_graph_hits_ = 0, draft_graph_misses_ = 0, draft_graph_captures_ = 0;
 };
 
 /// With a drafter in the pack (o.model's) --spec defaults to the whole block (8), else 0; a --spec of 2 or more without one

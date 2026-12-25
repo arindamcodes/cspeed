@@ -403,6 +403,15 @@ bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, co
     // skip it the way reserve_checkpoints() already does, instead of failing the request with the
     // adapter's "this model keeps no checkpoint"
     if (o.prompt_cache <= 0 || to < 1 || session().running_bytes() == 0) return true;
+    // Under --paged-kv (text-only), prefix reuse lives in the zero-copy Radix Trie + BoundarySnapshot;
+    // skip capturing a duplicate legacy ConvCheckpoint in host RAM.
+    if (session().paged_kv_enabled() && req_imgs.empty()) {
+        if (to >= 32) {
+            const std::vector<int32_t> ids(prompt.begin(), prompt.begin() + to);
+            session().paged_prefix_commit(ids.data(), to);
+        }
+        return true;
+    }
     ckd_finish();   // the save before this one lands first; one that failed has left the chain
     if (touch_check(to, source)) return true;
     const std::vector<int32_t> ids(prompt.begin(), prompt.begin() + to);

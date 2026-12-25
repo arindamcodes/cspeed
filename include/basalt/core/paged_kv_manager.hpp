@@ -102,6 +102,10 @@ public:
     /// matched position that also has an attached BoundarySnapshot (needed for hybrid SWA/conv models).
     PrefixMatch match_prefix(const int32_t* tokens, int64_t n_tokens, bool require_snapshot = false);
 
+    /// Check whether an exact committed prefix `[0 .. pos)` already has a BoundarySnapshot attached.
+    /// Does not mutate LRU/LFU stats or hit counters; used to skip redundant GPU->Host snapshot copies.
+    bool has_snapshot(const int32_t* tokens, int64_t pos) const;
+
     /// Attach sequence `seq_id` to a matched prefix of length `prefix_tokens` (must be a multiple of block_size
     /// when attaching purely from the Radix Trie, or <= matched_tokens). Zero-copy: increments refcounts
     /// and pins the Radix Trie path so ancestor blocks cannot be evicted while `seq_id` is live.

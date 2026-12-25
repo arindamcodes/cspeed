@@ -185,8 +185,32 @@ Flow Request::restore() {
     if (runtime_.paged_kv_enabled() && runtime_.req_imgs.empty() && want_cvec == runtime_.cvec_cached) {
         const int64_t max_prefix = n > 1 ? n - 1 : 0;
         if (max_prefix >= 32) {
-            const int64_t m = runtime_.paged_prefix_match(ids32.data(), max_prefix);
-            if (m > std::max(resume, slot_tokens)) {
+            int64_t m = runtime_.paged_prefix_match(ids32.data(), max_prefix);
+            // If another idle slot holds a longer aligned prefix of this conversation than the Radix Trie,
+            // lazily commit its tip on demand so this request restores zero-copy without eagerly snapshotting
+            // every slot at end_slot().
+            int best_idle = -1;
+            int64_t best_idle_aligned = std::max(m, resume);
+            for (int b = 0; b < (int) runtime_.bs.size(); ++b) {
+                if (b == own_slot) continue;
+                const BSlot& sl = runtime_.bs[(size_t) b];
+                if (sl.active || !sl.cached || sl.swapped || !sl.imgs.empty() || sl.cvec != want_cvec) continue;
+                const int64_t lim = std::min<int64_t>((int64_t) sl.ids.size(), max_prefix);
+                if (lim < best_idle_aligned + 32) continue;
+                int64_t eq = 0;
+                while (eq < lim && sl.ids[(size_t) eq] == ids32[(size_t) eq]) ++eq;
+                const int64_t aligned = (eq / 32) * 32;
+                if (aligned > best_idle_aligned) {
+                    best_idle_aligned = aligned;
+                    best_idle = b;
+                }
+            }
+            if (best_idle >= 0) {
+                const BSlot& sl = runtime_.bs[(size_t) best_idle];
+                runtime_.paged_prefix_commit_slot(best_idle, sl.ids.data(), best_idle_aligned);
+                m = runtime_.paged_prefix_match(ids32.data(), max_prefix);
+            }
+            if (m > resume && m >= slot_tokens) {
                 paged_tokens = m;
                 slot_source = -1;
                 slot_tokens = 0;

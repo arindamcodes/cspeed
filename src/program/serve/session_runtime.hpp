@@ -142,6 +142,10 @@ public:
     void paged_prefix_commit(const int32_t* tokens, int64_t n_tokens) override {
         session().paged_prefix_commit(tokens, n_tokens);
     }
+    void paged_prefix_commit_slot(int slot, const int32_t* tokens, int64_t n_tokens) override {
+        if (slot >= 0 && (size_t) slot < sessions_.size())
+            sessions_[(size_t) slot]->paged_prefix_commit(tokens, n_tokens);
+    }
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
     bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt);

@@ -15,8 +15,10 @@ constexpr uint64_t kKvScaleBytes = (uint64_t) kKvHeads * (kHeadDim / 64) * 2;   
 constexpr int kFrRing = 32;                // positions whose Markov context the ring keeps
 constexpr int kSlice = 8;                  // rows of one commit step (MMVQ's widest)
 constexpr int kRingExtra = 64;             // a sliding-window layer's ring: its window, a block and a window's rows past it
+constexpr int64_t kDsPagedFullWindow = 4096;   // bounded ring window for DSpark's full layer under multi-slot --paged-kv
 
 inline int64_t ring_cells(const DsparkGeometry& d) { return (int64_t) d.window + kRingExtra; }
+inline int64_t paged_full_ring_cells() { return kDsPagedFullWindow + kRingExtra; }
 inline int64_t full_cells(int64_t context) { return context + kDsBlock; }
 
 void ws_need(const DsparkGeometry& d, size_t& partial, size_t& tickets);

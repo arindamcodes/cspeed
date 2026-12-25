@@ -475,12 +475,15 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         // DSPARK HOOK: a session's drafter beside its own buffers, its full layers' cells in the main card's pool
         // with the pool a session's rings are a fixed region of it (ring_on), mapped while it holds a conversation
         const auto ring_on = [&](int c) { return session_ring_bytes(g, want, fp8_, int8_, nvfp4_, cut_, c); };
+        const auto ds_ring = [&] { return req.paged_kv && n_sess > 1 && want > 8192; };
         const auto own_on = [&](int c) {
-            return session_bytes(g, want, fp8_, int8_, nvfp4_, cut_, c) - ring_on(c) + (c == 0 && dspark_ ? dspark_session_bytes(pack_) : 0);
+            return session_bytes(g, want, fp8_, int8_, nvfp4_, cut_, c) - ring_on(c) +
+                   (c == 0 && dspark_ ? dspark_session_bytes(pack_, ds_ring(), dspark_kv_int8()) : 0);
         };
         // a pool of `positions` positions of one session (its granules rounded as `round` says)
         const auto one_on = [&](int c, int64_t positions, uint64_t round) {
-            return pool_bytes(g, positions, fp8_, int8_, nvfp4_, round, cut_, c) + (c == 0 && dspark_ ? dspark_pool_bytes(pack_, positions, round, dspark_kv_int8()) : 0);
+            return pool_bytes(g, positions, fp8_, int8_, nvfp4_, round, cut_, c) +
+                   (c == 0 && dspark_ ? dspark_pool_bytes(pack_, positions, round, dspark_kv_int8(), ds_ring()) : 0);
         };
         // the least pool: one session at the whole context with its rings (the pool takes what is left after the experts, and
         // the card's idle room holds expert copies that give way as caches grow; a conversation beyond the pool waits for room
@@ -768,10 +771,11 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         const uint64_t blk_bytes_all = (uint64_t) n_full * 2ull * blk_bytes_visit;
         const uint64_t gran = core::vmm::granularity();
         const uint64_t ring_one = session_ring_bytes(g, ctx_, fp8_, int8_, nvfp4_, 0, 0);
-        const uint64_t dspark_one = dspark_ ? dspark_pool_bytes(pack_, std::min<int64_t>(ctx_, 32768), gran, dspark_kv_int8()) : 0;
+        const bool ds_paged_ring = dspark_paged_ring();
+        const uint64_t dspark_one = (dspark_ && !ds_paged_ring) ? dspark_pool_bytes(pack_, std::min<int64_t>(ctx_, 32768), gran, dspark_kv_int8(), false) : 0;
         const int n_slots = this->sessions();
         const uint64_t budget = kv_pool_[0].pool.budget();
-        // Keep room in kv_pool_[0] for active slots' sliding-window rings + DSpark drafter full-layer cache.
+        // Keep room in kv_pool_[0] for active slots' sliding-window rings + DSpark drafter full-layer cache (0 when ringed).
         const uint64_t min_non_paged = ring_one + dspark_one;
         const uint64_t ideal_non_paged = (uint64_t) n_slots * ring_one + (uint64_t) std::min(n_slots, 4) * dspark_one;
         const uint64_t non_paged_keep = budget > ideal_non_paged + blk_bytes_all * (uint64_t) ((ctx_ + kKvBlockSize - 1) / kKvBlockSize)
@@ -842,9 +846,10 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         paged_kv_ = true;
         basalt::log::info("basalt inkling2",
                           "paged-kv enabled (MAX-style): %d physical blocks (%lld tokens, %.0f MiB, block_size=%d, eviction=%s, "
-                          "radix-trie+CoW, snap_ram=%.0f MiB; %.0f MiB left for sliding-window rings/drafter)",
+                          "radix-trie+CoW, dspark_ring=%s, snap_ram=%.0f MiB; %.0f MiB left for sliding-window rings/drafter)",
                           want_blocks, (long long) want_blocks * kKvBlockSize, (double) total_paged_bytes / (double) kMiB,
                           kKvBlockSize, core::paged_eviction_name(pcfg.eviction),
+                          ds_paged_ring ? "4096" : "off",
                           (double) pcfg.max_snapshot_bytes / (double) kMiB,
                           (double) kv_pool_[0].pool.budget() / (double) kMiB);
     }

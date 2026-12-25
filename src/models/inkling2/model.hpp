@@ -117,6 +117,7 @@ public:
     const core::SharedKvPool& kv_pool(int card) const { return kv_pool_[card]; }
     bool cache_int8() const { return int8_; }
     bool dspark_kv_int8() const { return int8_ || fp8_ || nvfp4_; }
+    bool dspark_paged_ring() const { return flags_.paged_kv && sessions() > 1 && ctx_ > 8192; }
     bool cache_nvfp4() const { return nvfp4_; }
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests
     /// and windows, so nothing reads the experts while it holds their memory (lend_room).

@@ -54,6 +54,63 @@ inline std::vector<int> batch_shares(const std::vector<std::vector<double>>& joi
 constexpr double kConfident = 0.5;
 constexpr int kSpecMin = 2, kSpecMax = 4;
 
+inline int deepinfer_draft_cap(int active_slots, int max_window) {
+    const int hw_max = std::max(0, max_window - 1);
+    const int by_c = active_slots <= 12 ? 7 : active_slots <= 24 ? 5 : 4;
+    return std::min(hw_max, by_c);
+}
+
+/// DeepInfer-style global survival-sorted confidence-scheduled verification with 16-row CUDA Graph bucket alignment:
+/// sorts all candidate drafts S_{i,k} = prod_{j<=k} p_{i,j} globally across the batch (no blind kSpecMin floor on
+/// low-confidence drafts), accepts drafts above a concurrency-scaled survival threshold theta, and snaps wide
+/// batches (n >= 8, cap >= 64) to clean 16-row CUDA graph buckets without padding junk drafts.
+inline std::vector<int> batch_deepinfer_shares(const std::vector<std::vector<double>>& joint, int slots, int cap,
+                                               int max_drafts, int active_slots = 0) {
+    const size_t n = joint.size();
+    if (n == 0) return {};
+    if ((int) n > cap) return std::vector<int>(n, cap);
+    const size_t busy = active_slots > 0 ? std::max<size_t>(n, (size_t) active_slots) : n;
+    // Marginal survival threshold scales smoothly with GPU utilization (busy/slots):
+    // low concurrency (C<=16): 0.08 (take nearly all profitable drafts up to 7); C=32: 0.18; C=64: 0.35.
+    const double theta = std::max(0.08, 0.35 * (double) busy / (double) std::max<size_t>(busy, (size_t) slots));
+    std::vector<std::pair<double, int>> cands;
+    cands.reserve(n * (size_t) std::max(1, max_drafts));
+    for (size_t i = 0; i < n; ++i) {
+        const int lim = std::min(max_drafts, (int) joint[i].size());
+        for (int k = 0; k < lim; ++k) cands.push_back({joint[i][(size_t) k], (int) i});
+    }
+    std::stable_sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    const int room = std::min((int) cands.size(), cap - (int) n);
+    int take = 0;
+    while (take < room && cands[(size_t) take].first >= theta) ++take;
+    // Snap wide-batch total rows to a 16-row CUDA graph bucket: round UP only when the extra drafts are still
+    // reasonably probable (>= 0.55 * theta), otherwise round DOWN to the previous 16-row bucket.
+    if (n >= 8 && cap >= 64 && room > 0) {
+        const int total = (int) n + take;
+        const int rem = total % 16;
+        if (rem != 0) {
+            const int up = total + (16 - rem);
+            const int down = total - rem;
+            const int up_take = up - (int) n;
+            const int down_take = down - (int) n;
+            bool can_up = (up <= cap && up_take <= room);
+            if (can_up && up_take > take) {
+                // Check average survival of the extra drafts needed to reach the upper 16-row bucket.
+                double sum_extra = 0.0;
+                for (int m = take; m < up_take; ++m) sum_extra += cands[(size_t) m].first;
+                const double avg_extra = sum_extra / (double) (up_take - take);
+                if (avg_extra >= 0.55 * theta) take = up_take;
+                else if (down >= (int) n && down_take >= 0) take = down_take;
+            } else if (down >= (int) n && down_take >= 0) {
+                take = down_take;
+            }
+        }
+    }
+    std::vector<int> rows(n, 1);
+    for (int m = 0; m < take; ++m) ++rows[(size_t) cands[(size_t) m].second];
+    return rows;
+}
+
 /// The rows of each slot's window by that rule (joint[i][k]: the chance slot i's drafts 0..k are all kept; `slots` the
 /// batch slots there are), within `cap`: past it the least likely drafts beyond each slot's first kSpecMin come off first,
 /// then a row at a time from the slot with most, the later slot on a tie, down to one each. With more slots than rows
@@ -410,6 +467,14 @@ public:
     /// A window of `rows` rows took `ms`.
     void observe(int rows, double ms) {
         if (rows < 1 || !(ms > 0.0) || !std::isfinite(ms)) return;
+        // Per-16-row CUDA graph bucket EMA for exact T_graph(R) lookup.
+        if (rows % 16 == 0) {
+            const int b = rows / 16;
+            if (b >= 1 && b < kMaxBuckets) {
+                bucket_ms_[b] = bucket_n_[b] == 0 ? ms : bucket_ms_[b] + 0.15 * (ms - bucket_ms_[b]);
+                ++bucket_n_[b];
+            }
+        }
         // relative rows (features / ms against 1): every window weighs the same whatever its cost
         const double f[3] = {1.0 / ms, (double) rows / ms, uniq(rows) / ms};
         for (int i = 0; i < 3; ++i) {
@@ -428,27 +493,65 @@ public:
     }
     bool ready() const { return ok_; }
     double predict(int rows) const { return std::max(1e-3, p_[0] + p_[1] * rows + p_[2] * uniq(rows)); }
-    /// Every slot's rows (one at least, `most` at most) from each slot's chances that its drafts 1.. are all accepted
-    /// (joint[i][j], falling in j): the drafts taken in order of their chance while the expected tokens a ms grow.
-    /// rounds_: the calls so far, for the exploration rounds before the fit holds.
+    double predict_bucket(int rows) const {
+        if (rows % 16 == 0) {
+            const int b = rows / 16;
+            if (b >= 1 && b < kMaxBuckets && bucket_n_[b] >= 3) return std::max(1e-3, bucket_ms_[b]);
+        }
+        return predict(rows);
+    }
+    /// DeepInfer-style bucket-aware confidence-scheduled verification:
+    /// predicts per-draft survival S_{i,k}, sorts candidates globally across the batch, and stops at the
+    /// CUDA-graph bucket R* maximizing E[tokens](R) / (T_graph(R) + T_draft).
     std::vector<int> shares(const std::vector<std::vector<double>>& joint, int most, int cap) {
         const int n = (int) joint.size();
         std::vector<int> out((size_t) n, 1);
         ++rounds_;
         std::vector<std::pair<double, int>> marg;
+        marg.reserve((size_t) n * (size_t) std::max(1, most - 1));
         for (int i = 0; i < n; ++i)
             for (int j = 0; j < (int) joint[(size_t) i].size() && j + 1 < most; ++j) marg.push_back({joint[(size_t) i][(size_t) j], i});
         std::stable_sort(marg.begin(), marg.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
         const int room = std::max(0, std::min((int) marg.size(), cap - n));
+        const bool wide_buckets = (n >= 8 && cap >= 64);
         int take = room;
         if (!ok_) {
-            if (rounds_ % 4 == 0 && room > 0) take = (int) (rng() % (uint32_t) (room + 1));
+            if (wide_buckets) {
+                // During brief calibration (12 rounds), probe clean 16-row CUDA graph buckets so we fit
+                // t(R) = a + b*R + c*U(R) quickly without capturing unaligned throwaway graphs.
+                const int max_r = n + room;
+                const int first_b = ((n + 15) / 16) * 16;
+                std::vector<int> cands;
+                cands.push_back(n);
+                for (int r = first_b; r <= max_r; r += 16)
+                    if (r > n) cands.push_back(r);
+                if (cands.back() < max_r && max_r == cap) cands.push_back(max_r);
+                const size_t nc = cands.size();
+                if (rounds_ % 3 == 0 && nc > 1) {
+                    const int pick_r = cands[(size_t) (rng() % (uint32_t) nc)];
+                    take = pick_r - n;
+                } else {
+                    // Default calibration operating point: ~2.5-3.0 rows/slot snapped to 16-row bucket.
+                    const int want_r = std::min(max_r, ((n * 3 + 15) / 16) * 16);
+                    int best_r = cands[0];
+                    for (int r : cands)
+                        if (r <= want_r) best_r = r;
+                    take = best_r - n;
+                }
+            } else if (rounds_ % 4 == 0 && room > 0) {
+                take = (int) (rng() % (uint32_t) (room + 1));
+            }
         } else {
-            double tok = n, best = n / (predict(n) + draft_ms_);
+            double tok = n;
+            double best = n / (predict_bucket(n) + draft_ms_);
             take = 0;
             for (int m = 1; m <= room; ++m) {
                 tok += marg[(size_t) m - 1].first;
-                const double v = tok / (predict(n + m) + draft_ms_);
+                const int r = n + m;
+                // For wide batches, evaluate only clean 16-row CUDA graph buckets (plus cap/max_r) so the
+                // optimizer maximizes real replayed graph throughput and avoids unaligned graph misses.
+                if (wide_buckets && (r % 16 != 0) && m != room) continue;
+                const double v = tok / (predict_bucket(r) + draft_ms_);
                 if (v > best) {
                     best = v;
                     take = m;
@@ -466,6 +569,7 @@ public:
     }
 private:
     static constexpr double kKeep = 0.995;   // an old window's weight fades by this a window
+    static constexpr int kMaxBuckets = 32;   // up to 512 rows in 16-row CUDA graph buckets
     uint32_t rng() { return seed_ = seed_ * 1664525u + 1013904223u; }
     // Non-negative least squares by coordinate descent on the columns scaled to unit RMS, a small ridge on the scaled
     // coefficients (NInfer's SpeculativeCostModel::fit)
@@ -497,9 +601,11 @@ private:
         for (int i = 0; i < 3; ++i) p_[i] = p[i];
         ok_ = true;
     }
-    static constexpr int64_t kMinWindows = 24;
+    static constexpr int64_t kMinWindows = 12;
     int e_ = 0, k_ = 0;
     double m_[3][3] = {}, v_[3] = {}, p_[3] = {}, w_ = 0.0;
+    double bucket_ms_[kMaxBuckets] = {};
+    int64_t bucket_n_[kMaxBuckets] = {};
     double draft_ms_ = 0.0;
     int64_t n_ = 0, nd_ = 0, rounds_ = 0;
     bool ok_ = false;

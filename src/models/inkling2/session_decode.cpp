@@ -157,72 +157,98 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         for (int i = 0; i < v.n; ++i) sh_->last_seg_ss[(size_t) i] = (const void*) v.ss[i];
     }
 
-    // Build Multi-Family CascadePlan: partition batch segments into shared-prefix families (>= 2 segments sharing >= 256 keys).
+    // Build Multi-Family CascadePlan: cache O(N^2 + N*blocks) clustering when active sessions and their
+    // prefix block tables haven't changed (saves ~500K CPU int32 compares/step at C=64 @ 250K!).
     shared_prefix_keys_ = 0;
     cascade_total_tiles_ = 0;
     cascade_has_independent_ = 0;
     if (m_.paged_kv() && v.n >= 2 && !v.w.positions.empty()) {
         constexpr size_t kMinBlks = 256 / kKvBlockSize;
-        struct Cluster {
-            int segs[bk::kWindowSegsMax];
-            int count = 0;
-        };
-        Cluster clusters[bk::kWindowSegsMax];
-        int n_clusters = 0;
-        for (int i = 0; i < v.n; ++i) {
-            const auto& si = *static_cast<const Session*>(v.ss[i]);
-            if (si.host_bt_.size() < kMinBlks) continue;
-            bool valid_head = true;
-            for (size_t b = 0; b < kMinBlks; ++b)
-                if (si.host_bt_[b] < 0) { valid_head = false; break; }
-            if (!valid_head) continue;
-            int found = -1;
-            for (int ci = 0; ci < n_clusters; ++ci) {
-                const auto& sr = *static_cast<const Session*>(v.ss[clusters[ci].segs[0]]);
-                if (std::memcmp(sr.host_bt_.data(), si.host_bt_.data(), kMinBlks * sizeof(int32_t)) == 0) {
-                    found = ci;
+        bool bt_changed = seg_changed || !sh_->cached_clusters_valid || (int) sh_->last_bt_gens.size() != v.n;
+        if (!bt_changed) {
+            for (int i = 0; i < v.n; ++i) {
+                if (sh_->last_bt_gens[(size_t) i] != static_cast<const Session*>(v.ss[i])->bt_prefix_gen_) {
+                    bt_changed = true;
                     break;
                 }
             }
-            if (found >= 0) {
-                clusters[found].segs[clusters[found].count++] = i;
-            } else {
-                clusters[n_clusters].segs[0] = i;
-                clusters[n_clusters].count = 1;
-                ++n_clusters;
+        }
+        if (bt_changed) {
+            sh_->cached_clusters.clear();
+            sh_->last_bt_gens.resize((size_t) v.n);
+            for (int i = 0; i < v.n; ++i) sh_->last_bt_gens[(size_t) i] = static_cast<const Session*>(v.ss[i])->bt_prefix_gen_;
+            struct Cluster {
+                int segs[bk::kWindowSegsMax];
+                int count = 0;
+            };
+            Cluster clusters[bk::kWindowSegsMax];
+            int n_clusters = 0;
+            for (int i = 0; i < v.n; ++i) {
+                const auto& si = *static_cast<const Session*>(v.ss[i]);
+                if (si.host_bt_.size() < kMinBlks) continue;
+                bool valid_head = true;
+                for (size_t b = 0; b < kMinBlks; ++b)
+                    if (si.host_bt_[b] < 0) { valid_head = false; break; }
+                if (!valid_head) continue;
+                int found = -1;
+                for (int ci = 0; ci < n_clusters; ++ci) {
+                    const auto& sr = *static_cast<const Session*>(v.ss[clusters[ci].segs[0]]);
+                    if (std::memcmp(sr.host_bt_.data(), si.host_bt_.data(), kMinBlks * sizeof(int32_t)) == 0) {
+                        found = ci;
+                        break;
+                    }
+                }
+                if (found >= 0) {
+                    clusters[found].segs[clusters[found].count++] = i;
+                } else {
+                    clusters[n_clusters].segs[0] = i;
+                    clusters[n_clusters].count = 1;
+                    ++n_clusters;
+                }
             }
+            for (int ci = 0; ci < n_clusters && (int) sh_->cached_clusters.size() < kMaxCascadeGroups; ++ci) {
+                if (clusters[ci].count < 2) continue;
+                const int ref_seg = clusters[ci].segs[0];
+                const auto& sref = *static_cast<const Session*>(v.ss[ref_seg]);
+                size_t common_blks = sref.host_bt_.size();
+                for (int k = 1; k < clusters[ci].count && common_blks > 0; ++k) {
+                    const auto& sk = *static_cast<const Session*>(v.ss[clusters[ci].segs[k]]);
+                    common_blks = std::min(common_blks, sk.host_bt_.size());
+                    size_t match = 0;
+                    while (match < common_blks && sref.host_bt_[match] == sk.host_bt_[match] && sref.host_bt_[match] >= 0) ++match;
+                    common_blks = match;
+                }
+                if (common_blks < kMinBlks) continue;
+                Shared::CachedCluster cc;
+                cc.count = clusters[ci].count;
+                cc.ref_seg = ref_seg;
+                cc.common_blks = common_blks;
+                for (int k = 0; k < cc.count; ++k) cc.segs[k] = clusters[ci].segs[k];
+                sh_->cached_clusters.push_back(cc);
+            }
+            sh_->cached_clusters_valid = true;
         }
         CascadePlan& plan = *sh_->cascade_h;
         plan = CascadePlan{};
         int row_cursor = 0;
-        for (int ci = 0; ci < n_clusters && plan.n_groups < kMaxCascadeGroups; ++ci) {
-            if (clusters[ci].count < 2) continue;
-            const int ref_seg = clusters[ci].segs[0];
-            const auto& sref = *static_cast<const Session*>(v.ss[ref_seg]);
-            size_t common_blks = sref.host_bt_.size();
-            for (int k = 1; k < clusters[ci].count && common_blks > 0; ++k) {
-                const auto& sk = *static_cast<const Session*>(v.ss[clusters[ci].segs[k]]);
-                common_blks = std::min(common_blks, sk.host_bt_.size());
-                size_t match = 0;
-                while (match < common_blks && sref.host_bt_[match] == sk.host_bt_[match] && sref.host_bt_[match] >= 0) ++match;
-                common_blks = match;
-            }
+        for (const Shared::CachedCluster& cc : sh_->cached_clusters) {
+            if (plan.n_groups >= kMaxCascadeGroups) break;
             int32_t min_pos = INT32_MAX;
             int grp_rows = 0;
-            for (int k = 0; k < clusters[ci].count; ++k) {
-                const int sg = clusters[ci].segs[k];
+            for (int k = 0; k < cc.count; ++k) {
+                const int sg = cc.segs[k];
                 const int r0 = wsegs.row0[sg], r1 = wsegs.row0[sg + 1];
                 grp_rows += (r1 - r0);
                 for (int r = r0; r < r1; ++r) min_pos = std::min(min_pos, v.w.positions[(size_t) r]);
             }
-            const int32_t spk = std::min<int32_t>((int32_t) common_blks * kKvBlockSize, std::max<int32_t>(0, min_pos)) & ~63;
+            const int32_t spk = std::min<int32_t>((int32_t) cc.common_blks * kKvBlockSize, std::max<int32_t>(0, min_pos)) & ~63;
             if (spk < 256) continue;
             const int g_tiles = (grp_rows * (kHeads / kKvHeads) + 63) / 64;
             if (plan.total_tiles + g_tiles > kMaxCascadeTiles) continue;
             const int gid = plan.n_groups++;
-            plan.groups[gid] = {row_cursor, grp_rows, ref_seg, spk};
-            for (int k = 0; k < clusters[ci].count; ++k) {
-                const int sg = clusters[ci].segs[k];
+            plan.groups[gid] = {row_cursor, grp_rows, cc.ref_seg, spk};
+            for (int k = 0; k < cc.count; ++k) {
+                const int sg = cc.segs[k];
                 plan.seg_prefix_keys[sg] = spk;
                 for (int r = wsegs.row0[sg]; r < wsegs.row0[sg + 1]; ++r)
                     plan.row_ids[row_cursor++] = (int16_t) r;
@@ -249,10 +275,13 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     }
     key.push_back((uint64_t) cascade_total_tiles_);
     key.push_back((uint64_t) cascade_has_independent_);
+    key.push_back((uint64_t) (batch_fused_greedy(v) ? 1 : 0));
     key.push_back(cpu_ = cpu_layers());
     if (cpu_) sh_->cpu->wake();
     if (!check(err)) return false;
     ++sh_->logits_gen;
+    sh_->batch_rows_checked = false;
+    sh_->batch_rows_sampled = false;
     tally_dirty_ = true;
     held.passed = true;
     return true;
@@ -264,10 +293,21 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
     return false;
 }
 
-bool Session::batch_forward(const model::BatchView& v, std::string&) {
+bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     view_ = &v;
     body(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos, v.w.rows));
     view_ = nullptr;
+    // DeepInfer graph-captured greedy sampling + fused pinned D2H inside the batch CUDA graph.
+    if (batch_fused_greedy(v)) {
+        bk::SamplerParams gp;
+        gp.greedy = true;
+        gp.temperature = 0.f;
+        bk::sample_tokens(blog_, v.w.rows, g_.n_vocab, nullptr, 0, gp, pick_all_, v.stream);
+        if (cudaMemcpyAsync(pick_all_h_, pick_all_, (size_t) v.w.rows * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
+            err = "the pick failed";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -306,22 +346,80 @@ bool Session::greedy_window(const model::BatchView& v) {
     return true;
 }
 
+bool Session::batch_fused_greedy(const model::BatchView& v) {
+    if (!greedy_window(v)) return false;
+    for (int i = 0; i < v.n; ++i)
+        if (v.reqs[i].logits != nullptr) return false;
+    return true;
+}
+
 const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string& err) {
-    if (!greedy_window(v)) return draw(v.reqs[i], 0, v.head[i], err, v.stream);
-    if (!draw_setup(v.reqs[i], 0, v.head[i], err, v.stream)) return nullptr;
     Session& lead = *static_cast<Session*>(v.ss[0]);
-    if (i == 0) {
-        bk::SamplerParams gp;
-        gp.greedy = true;
-        gp.temperature = 0.f;
-        bk::sample_tokens(blog_, v.w.rows, g_.n_vocab, nullptr, 0, gp, pick_all_, v.stream);
-        if (cudaMemcpyAsync(pick_all_h_, pick_all_, (size_t) v.w.rows * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
-            err = "the pick failed";
-            return nullptr;
+    if (batch_fused_greedy(v)) {
+        // Sampling + D2H were already captured and replayed inside batch_forward's CUDA graph!
+        if (!draw_setup(v.reqs[i], 0, v.head[i], err, v.stream)) return nullptr;
+        const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+        return lead.pick_all_h_ + (sg.row0 + sg.rows - v.head[i]);
+    }
+    if (greedy_window(v)) {
+        if (!draw_setup(v.reqs[i], 0, v.head[i], err, v.stream)) return nullptr;
+        if (!sh_->batch_rows_checked) {
+            sh_->batch_rows_checked = true;
+            bk::SamplerParams gp;
+            gp.greedy = true;
+            gp.temperature = 0.f;
+            bk::sample_tokens(blog_, v.w.rows, g_.n_vocab, nullptr, 0, gp, lead.pick_all_, v.stream);
+            if (cudaMemcpyAsync(lead.pick_all_h_, lead.pick_all_, (size_t) v.w.rows * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
+                err = "the pick failed";
+                return nullptr;
+            }
+        }
+        const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+        return lead.pick_all_h_ + (sg.row0 + sg.rows - v.head[i]);
+    }
+    // Single-launch batched non-greedy sampling (sample_rows_sorted + 1 D2H) when all segments are eligible
+    // (no per-slot history penalties, no logit bias, top_k <= 32, n_drawn <= 1).
+    if (!sh_->batch_rows_checked) {
+        sh_->batch_rows_checked = true;
+        sh_->batch_rows_sampled = false;
+        bool eligible = true;
+        for (int s = 0; s < v.n && eligible; ++s) {
+            const auto& rs = v.reqs[s];
+            const auto* ss = static_cast<const Session*>(v.ss[s]);
+            if (ss->draws_.bias_on() || (rs.history != nullptr && rs.history_len > 0 && rs.sampling && rs.sampling->penalty_last_n > 0))
+                eligible = false;
+        }
+        if (eligible) {
+            sh_->batch_row_params.resize((size_t) v.w.rows);
+            for (int s = 0; s < v.n; ++s) {
+                const auto& rs = v.reqs[s];
+                const auto& sg = v.w.segs[(size_t) s];
+                bk::SamplerParams sp;
+                if (rs.sampling) sp = *rs.sampling;
+                else { sp.greedy = true; sp.temperature = 0.f; }
+                sp.logit_bias = nullptr;
+                for (int r = 0; r < sg.rows; ++r) {
+                    bk::SamplerParams rp = sp;
+                    rp.counter = sp.counter + (uint64_t) r;
+                    sh_->batch_row_params[(size_t) (sg.row0 + r)] = rp;
+                }
+            }
+            if (bk::sample_rows_supported(sh_->batch_row_params.data(), v.w.rows, g_.n_vocab, v.stream)) {
+                bk::sample_rows_sorted(blog_, v.w.rows, g_.n_vocab, nullptr, 0, sh_->batch_row_params.data(), lead.pick_all_, v.stream);
+                if (cudaMemcpyAsync(lead.pick_all_h_, lead.pick_all_, (size_t) v.w.rows * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
+                    err = "the pick failed";
+                    return nullptr;
+                }
+                sh_->batch_rows_sampled = true;
+            }
         }
     }
-    const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
-    return lead.pick_all_h_ + (sg.row0 + sg.rows - v.head[i]);
+    if (sh_->batch_rows_sampled) {
+        if (!draw_setup(v.reqs[i], 0, v.head[i], err, v.stream)) return nullptr;
+        const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+        return lead.pick_all_h_ + (sg.row0 + sg.rows - v.head[i]);
+    }
+    return draw(v.reqs[i], 0, v.head[i], err, v.stream);
 }
 
 // a draw of one row again, with optional allow mask and/or bias override

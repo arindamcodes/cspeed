@@ -42,6 +42,14 @@ namespace bk = basalt::kernels;
 DsparkBatch::DsparkBatch() = default;
 
 DsparkBatch::~DsparkBatch() {
+    if (draft_graph_hits_ + draft_graph_misses_ > 0) {
+        const uint64_t tot = draft_graph_hits_ + draft_graph_misses_;
+        basalt::log::info("basalt inkling2", "dspark batch cuda graphs: %llu/%llu hits (%.1f%% replay, %llu captures)",
+                          (unsigned long long) draft_graph_hits_, (unsigned long long) tot,
+                          100.0 * (double) draft_graph_hits_ / (double) tot,
+                          (unsigned long long) draft_graph_captures_);
+    }
+    draft_graphs_.clear();
     for (void* p : allocs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
 }
@@ -53,7 +61,7 @@ void* DsparkBatch::dev(size_t bytes, bool& ok) {
 }
 
 bool DsparkBatch::init(const DsparkWeights* w, int max_sessions, int max_rows, int tap_rows, float* tap, int64_t context,
-                       std::string& err) {
+                       std::string& err, bool paged_ring) {
     if (!w || max_sessions <= 1) return true;
     if (w->df2) {
         df2_ = std::make_unique<Dflash2Batch>();
@@ -63,14 +71,16 @@ bool DsparkBatch::init(const DsparkWeights* w, int max_sessions, int max_rows, i
     const size_t E = kE, V = (size_t) w->n_vocab, ff = (size_t) d.n_ff;
     const int S = std::min(max_sessions, kMaxDraftSessions);
     const int S_all = std::max(S, std::min(max_sessions, (int) bk::kWindowSegsMax));
-    const int max_dr_rows = std::max(S * kDsDrafts, S_all * kBatchDrafts);
-    const int CR = 64;
+    const int max_dr_rows = std::min(320, std::max(S * kDsDrafts, S_all * kBatchDrafts));
+    const int CR = std::max(64, ((std::min(S_all * 5, kMaxChunkRows) + bk::wgemm::kRows - 1) / bk::wgemm::kRows) * bk::wgemm::kRows);
+    const int n_groups = CR / bk::wgemm::kRows;
     bool ok = true;
     auto f = [&](size_t n) { return (float*) dev(n * 4, ok); };
     max_sessions_ = S;
     max_all_sessions_ = S_all;
     max_dr_rows_ = max_dr_rows;
     max_rows_ = max_rows;
+    chunk_rows_ = CR;
     tap_rows_ = std::max(tap_rows, kSlice);
     tap_ = tap;
     // commit_batch scratch
@@ -97,17 +107,17 @@ bool DsparkBatch::init(const DsparkWeights* w, int max_sessions, int max_rows, i
     vb_ = f((size_t) CR * kKV);
     qr_ = f((size_t) CR * kQ);
     attn_ = f((size_t) CR * kQ);
-    act_a_ = dev(bk::wgemm::act_bytes(kQ), ok);
-    act_h_ = dev(bk::wgemm::act_bytes((int64_t) ff), ok);
+    act_a_ = dev((size_t) n_groups * bk::wgemm::act_bytes(kQ), ok);
+    act_h_ = dev((size_t) n_groups * bk::wgemm::act_bytes((int64_t) ff), ok);
     {
         size_t pf = 0, tk = 0;
         ws_need(d, pf, tk);
-        ws_.partial = f(std::max<size_t>(pf, 1));
-        ws_.tickets = (int32_t*) dev(std::max<size_t>(tk, 1) * 4, ok);
-        ws_.partial_floats = pf;
-        ws_.tickets_n = tk;
+        ws_.partial = f(std::max<size_t>((size_t) n_groups * pf, 1));
+        ws_.tickets = (int32_t*) dev(std::max<size_t>((size_t) n_groups * tk, 1) * 4, ok);
+        ws_.partial_floats = (size_t) n_groups * pf;
+        ws_.tickets_n = (size_t) n_groups * tk;
     }
-    att_cells_ = std::max(ring_cells(d), full_cells(context));
+    att_cells_ = std::max(ring_cells(d), paged_ring ? paged_full_ring_cells() : full_cells(context));
     att_scr_ = f(bk::gqa_decode_scratch_floats(att_cells_, CR, kHeads, kHeadDim));
     // head batch scratch: per-draft-row buffers hold max_dr_rows rows (a pass of draft()); per-slot state holds S_all slots
     hd_ = f((size_t) max_dr_rows * E);
@@ -250,100 +260,161 @@ model::Result DsparkBatch::draft(DsparkHook* const* hooks, const int32_t* anchor
         return wg::Matrix{(const uint8_t*) p, rows, scale, y, ld_y};
     };
     try {
-        bk::PdlScope pdl(true);
-        const int step_B = (B * n_max <= max_dr_rows_) ? B : max_sessions_;
-        for (int b0 = 0; b0 < B; b0 += step_B) {
-            const int cb = std::min(step_B, B - b0);
-            int sub_nmax = 1;
-            for (int i = 0; i < cb; ++i) sub_nmax = std::max(sub_nmax, act_n[b0 + i]);
-            // a block of the anchor and as many masks as drafts are wanted: its attention sees only these rows (the drafts
-            // then differ from a whole block's), and a chunk holds as many blocks as its rows take
-            const int blk = sub_nmax + 1;
-            const int chunk_slots = std::min(cb, kChunkSlots * kDsBlock / blk);
-            for (int s0 = 0; s0 < cb; s0 += chunk_slots) {
-                const int cn = std::min(chunk_slots, cb - s0);
-                const int R = cn * blk;
-                DsBatchFr frs;
-                for (int c = 0; c < cn; ++c) frs.fr[c] = act[b0 + s0 + c]->fr_;
-                dspark_block_inputs_batch(w.embedding, meta_d_ + 2 * (b0 + s0), w.embed_norm, d.rms_eps, w.mask, blk, cn, x_,
-                                          prev_ + (b0 + s0), state_ + (size_t) (b0 + s0) * 2 * kDsRank, frs, kFrRing,
-                                          frc_ + (size_t) (b0 + s0) * kE, w.w1, w1_row_ + (size_t) (b0 + s0) * kDsRank, st);
-                for (int l = 0; l < d.n_layers; ++l) {
-                    const DsparkLayer& L = w.layer[(size_t) l];
-                    const float* sc = L.fp4_scale;
-                    wg::norm_pack(x_, L.attn_norm, d.rms_eps, kE, R, act_a_, nullptr, st);
-                    wg::Call qkv;
-                    qkv.fmt = wg::Format::Nvfp4;
-                    qkv.K = kE;
-                    qkv.n = 3;
-                    qkv.m[0] = mat(L.wq, kQ, sc + 0, q_, kQ);
-                    qkv.m[1] = mat(L.wk, kKV, sc + 1, kb_, kKV);
-                    qkv.m[2] = mat(L.wv, kKV, sc + 2, vb_, kKV);
-                    wg::gemm(qkv, act_a_, R, ws_, st);
-                    DsBatchKv kv;
-                    bk::GqaWindowSeg gsegs[bk::kWindowSegsMax] = {};
-                    int64_t max_cells = 0;
-                    const int64_t cap = act[b0 + s0]->cache_[(size_t) l].cap;
-                    const bool ring = act[b0 + s0]->cache_[(size_t) l].ring;
-                    for (int c = 0; c < cn; ++c) {
-                        const DsparkHook::Cache& cc = act[b0 + s0 + c]->cache_[(size_t) l];
-                        DsparkHook::put_cache(cc, c, kv.k, kv.v, kv.ks, kv.vs);
-                        const int64_t p0 = act_pos[b0 + s0 + c];
-                        const int64_t win = ring ? (int64_t) d.window + 1 : p0 + blk;
-                        const int64_t cells = p0 + blk - std::max<int64_t>(0, p0 - win + 1) + 64;
-                        max_cells = std::max(max_cells, std::min(att_cells_, cells));
-                        gsegs[c] = {cc.k, cc.v, p0, blk, p0 + blk, win, cc.cap, true, cc.q8};
+        // Check whether all drafter layers use bounded rings so pos_dev makes gqa_window_attn_segs 100% graph-capturable.
+        bool all_ring = true;
+        for (int l = 0; l < d.n_layers && all_ring; ++l)
+            if (!act[0]->cache_[(size_t) l].ring) all_ring = false;
+
+        auto emit_draft = [&](bool use_pos_dev) {
+            bk::PdlScope pdl(true);
+            const int step_B = (B * n_max <= max_dr_rows_) ? B : max_sessions_;
+            for (int b0 = 0; b0 < B; b0 += step_B) {
+                const int cb = std::min(step_B, B - b0);
+                int sub_nmax = 1;
+                for (int i = 0; i < cb; ++i) sub_nmax = std::max(sub_nmax, act_n[b0 + i]);
+                const int blk = sub_nmax + 1;
+                const int chunk_slots = std::max(1, std::min(cb, chunk_rows_ / blk));
+                for (int s0 = 0; s0 < cb; s0 += chunk_slots) {
+                    const int cn = std::min(chunk_slots, cb - s0);
+                    const int R = cn * blk;
+                    DsBatchFr frs;
+                    for (int c = 0; c < cn; ++c) frs.fr[c] = act[b0 + s0 + c]->fr_;
+                    dspark_block_inputs_batch(w.embedding, meta_d_ + 2 * (b0 + s0), w.embed_norm, d.rms_eps, w.mask, blk, cn, x_,
+                                              prev_ + (b0 + s0), state_ + (size_t) (b0 + s0) * 2 * kDsRank, frs, kFrRing,
+                                              frc_ + (size_t) (b0 + s0) * kE, w.w1, w1_row_ + (size_t) (b0 + s0) * kDsRank, st);
+                    for (int l = 0; l < d.n_layers; ++l) {
+                        const DsparkLayer& L = w.layer[(size_t) l];
+                        const float* sc = L.fp4_scale;
+                        wg::norm_pack(x_, L.attn_norm, d.rms_eps, kE, R, act_a_, nullptr, st);
+                        wg::Call qkv;
+                        qkv.fmt = wg::Format::Nvfp4;
+                        qkv.K = kE;
+                        qkv.n = 3;
+                        qkv.m[0] = mat(L.wq, kQ, sc + 0, q_, kQ);
+                        qkv.m[1] = mat(L.wk, kKV, sc + 1, kb_, kKV);
+                        qkv.m[2] = mat(L.wv, kKV, sc + 2, vb_, kKV);
+                        wg::gemm(qkv, act_a_, R, ws_, st);
+                        DsBatchKv kv;
+                        bk::GqaWindowSeg gsegs[bk::kWindowSegsMax] = {};
+                        int64_t max_cells = 0;
+                        const int64_t cap = act[b0 + s0]->cache_[(size_t) l].cap;
+                        const bool ring = act[b0 + s0]->cache_[(size_t) l].ring;
+                        for (int c = 0; c < cn; ++c) {
+                            const DsparkHook::Cache& cc = act[b0 + s0 + c]->cache_[(size_t) l];
+                            DsparkHook::put_cache(cc, c, kv.k, kv.v, kv.ks, kv.vs);
+                            const int64_t p0 = act_pos[b0 + s0 + c];
+                            const int64_t win = ring ? cc.window + 1 : p0 + blk;
+                            const int64_t cells = use_pos_dev
+                                                      ? (cc.window + blk + 64)
+                                                      : (p0 + blk - std::max<int64_t>(0, p0 - win + 1) + 64);
+                            max_cells = std::max(max_cells, std::min(att_cells_, cells));
+                            gsegs[c] = {cc.k, cc.v, p0, blk, p0 + blk, win, cc.cap, true, cc.q8, 0,
+                                        use_pos_dev ? (meta_d_ + 2 * (b0 + s0 + c) + 1) : nullptr, false};
+                        }
+                        dspark_block_qk_prep_batch(q_, kb_, vb_, L.q_norm, L.k_norm, d.rms_eps, d.rope_base, meta_d_ + 2 * (b0 + s0),
+                                                   blk, cn, qr_, kv, cap, st);
+                        bk::gqa_window_attn_segs(qr_, kHeads, kKvHeads, kHeadDim, gsegs, cn, att_scr_, max_cells, attn_, st);
+                        wg::pack(attn_, kQ, kQ, R, act_a_, st);
+                        wg::Call o;
+                        o.fmt = wg::Format::Nvfp4;
+                        o.K = kQ;
+                        o.epi = wg::Epilogue::Add;
+                        o.m[0] = mat(L.wo, kE, sc + 3, x_, kE);
+                        wg::gemm(o, act_a_, R, ws_, st);
+                        wg::norm_pack(x_, L.post_norm, d.rms_eps, kE, R, act_a_, nullptr, st);
+                        wg::Call gu;
+                        gu.fmt = wg::Format::Nvfp4;
+                        gu.K = kE;
+                        gu.n = 2;
+                        gu.epi = wg::Epilogue::SwiGLU;
+                        gu.m[0] = mat(L.gate, d.n_ff, sc + 4, nullptr, d.n_ff);
+                        gu.m[1] = mat(L.up, d.n_ff, sc + 5, nullptr, d.n_ff);
+                        gu.act_out = act_h_;
+                        wg::gemm(gu, act_a_, R, ws_, st);
+                        wg::Call dn;
+                        dn.fmt = wg::Format::Nvfp4;
+                        dn.K = d.n_ff;
+                        dn.epi = wg::Epilogue::Add;
+                        dn.m[0] = mat(L.down, kE, sc + 6, x_, kE);
+                        wg::gemm(dn, act_h_, R, ws_, st);
                     }
-                    dspark_block_qk_prep_batch(q_, kb_, vb_, L.q_norm, L.k_norm, d.rms_eps, d.rope_base, meta_d_ + 2 * (b0 + s0),
-                                               blk, cn, qr_, kv, cap, st);
-                    bk::gqa_window_attn_segs(qr_, kHeads, kKvHeads, kHeadDim, gsegs, cn, att_scr_, max_cells, attn_, st);
-                    wg::pack(attn_, kQ, kQ, R, act_a_, st);
-                    wg::Call o;
-                    o.fmt = wg::Format::Nvfp4;
-                    o.K = kQ;
-                    o.epi = wg::Epilogue::Add;
-                    o.m[0] = mat(L.wo, kE, sc + 3, x_, kE);
-                    wg::gemm(o, act_a_, R, ws_, st);
-                    wg::norm_pack(x_, L.post_norm, d.rms_eps, kE, R, act_a_, nullptr, st);
-                    wg::Call gu;
-                    gu.fmt = wg::Format::Nvfp4;
-                    gu.K = kE;
-                    gu.n = 2;
-                    gu.epi = wg::Epilogue::SwiGLU;
-                    gu.m[0] = mat(L.gate, d.n_ff, sc + 4, nullptr, d.n_ff);
-                    gu.m[1] = mat(L.up, d.n_ff, sc + 5, nullptr, d.n_ff);
-                    gu.act_out = act_h_;
-                    wg::gemm(gu, act_a_, R, ws_, st);
-                    wg::Call dn;
-                    dn.fmt = wg::Format::Nvfp4;
-                    dn.K = d.n_ff;
-                    dn.epi = wg::Epilogue::Add;
-                    dn.m[0] = mat(L.down, kE, sc + 6, x_, kE);
-                    wg::gemm(dn, act_h_, R, ws_, st);
+                    bk::rms_norm_rows(x_, w.norm, R, kE, d.rms_eps, h_, st);
+                    dspark_pack_draft_rows(h_, blk, cn, s0, sub_nmax, hd_, st);
                 }
-                bk::rms_norm_rows(x_, w.norm, R, kE, d.rms_eps, h_, st);
-                dspark_pack_draft_rows(h_, blk, cn, s0, sub_nmax, hd_, st);
+                const DsHead head = w.head_args();
+                const size_t lq_row_b = bk::native_q8_1_bytes(kDsRank, 1);
+                bk::native_quantize_q8_1(hd_, hq_, kE, cb * sub_nmax, st);
+                dspark_head_base_batch(head, hq_, cb, sub_nmax, head_cols_, approx_, st);
+                bk::bf16_gemv_fp32_mmvf_cols(hd_, w.w_h, ctx_h_, kE, kDsRnn, cb * sub_nmax, st);
+                bk::bf16_gemv_fp32_mmvf_cols(frc_ + (size_t) b0 * kE, w.w_f, ctx_f_ + (size_t) b0 * kDsRnn, kE, kDsRnn, cb, st);
+                for (int i = 0; i < sub_nmax; ++i) {
+                    void* lq_step = static_cast<char*>(lat_q_) + (size_t) i * cb * lq_row_b;
+                    float* lat_step = latent_ + (size_t) b0 * kDsRank;
+                    dspark_markov_step_batch(ctx_h_, ctx_f_ + (size_t) b0 * kDsRnn, w.rnn_b, w.w_sp,
+                                             w1_row_ + (size_t) b0 * kDsRank, state_ + (size_t) b0 * 2 * kDsRank,
+                                             i, sub_nmax, cb, lat_step, st, lq_step);
+                    dspark_combine_h_batch(hd_, lat_step, w.out_w, w.out_b, i, sub_nmax, cb, h_eff_q_, st);
+                    dspark_head_pick_batch(head, hq_, lq_step, approx_, i, sub_nmax, cb, lat_cols_, head_scr_, head_scr_stride_, prev_ + b0,
+                                           ids_d_ + (size_t) b0 * kDsBlock, conf_d_ + (size_t) b0 * kDsBlock, w.w1,
+                                           w1_row_ + (size_t) b0 * kDsRank, st, h_eff_q_);
+                }
             }
-            const DsHead head = w.head_args();
-            const size_t lq_row_b = bk::native_q8_1_bytes(kDsRank, 1);
-            bk::native_quantize_q8_1(hd_, hq_, kE, cb * sub_nmax, st);
-            dspark_head_base_batch(head, hq_, cb, sub_nmax, head_cols_, approx_, st);
-            bk::bf16_gemv_fp32_mmvf_cols(hd_, w.w_h, ctx_h_, kE, kDsRnn, cb * sub_nmax, st);
-            bk::bf16_gemv_fp32_mmvf_cols(frc_ + (size_t) b0 * kE, w.w_f, ctx_f_ + (size_t) b0 * kDsRnn, kE, kDsRnn, cb, st);
-            for (int i = 0; i < sub_nmax; ++i) {
-                void* lq_step = static_cast<char*>(lat_q_) + (size_t) i * cb * lq_row_b;
-                float* lat_step = latent_ + (size_t) b0 * kDsRank;
-                dspark_markov_step_batch(ctx_h_, ctx_f_ + (size_t) b0 * kDsRnn, w.rnn_b, w.w_sp,
-                                         w1_row_ + (size_t) b0 * kDsRank, state_ + (size_t) b0 * 2 * kDsRank,
-                                         i, sub_nmax, cb, lat_step, st, lq_step);
-                dspark_combine_h_batch(hd_, lat_step, w.out_w, w.out_b, i, sub_nmax, cb, h_eff_q_, st);
-                dspark_head_pick_batch(head, hq_, lq_step, approx_, i, sub_nmax, cb, lat_cols_, head_scr_, head_scr_stride_, prev_ + b0,
-                                       ids_d_ + (size_t) b0 * kDsBlock, conf_d_ + (size_t) b0 * kDsBlock, w.w1,
-                                       w1_row_ + (size_t) b0 * kDsRank, st, h_eff_q_);
+            cudaMemcpyAsync(ids_h_, ids_d_, (size_t) B * kDsBlock * 4, cudaMemcpyDeviceToHost, st);
+            cudaMemcpyAsync(conf_h_, conf_d_, (size_t) B * kDsBlock * 4, cudaMemcpyDeviceToHost, st);
+        };
+
+        if (!all_ring) {
+            emit_draft(false);
+        } else {
+            model::GraphLru<core::CapturedGraph>::Key gkey;
+            gkey.reserve((size_t) B + 3);
+            gkey.push_back((uint64_t) B);
+            gkey.push_back((uint64_t) n_max);
+            gkey.push_back((uint64_t) (uintptr_t) st);
+            for (int i = 0; i < B; ++i) gkey.push_back((uint64_t) (uintptr_t) act[i]);
+            std::string gerr;
+            if (core::CapturedGraph* g = draft_graphs_.find(gkey)) {
+                ++draft_graph_hits_;
+                if (!g->launch(st, gerr)) return {model::Status::Error, "inkling2: dspark graph: " + gerr};
+            } else if (uint8_t* seen = draft_seen_.find(gkey); seen == nullptr) {
+                ++draft_graph_misses_;
+                draft_seen_.insert(std::move(gkey), uint8_t(1));
+                emit_draft(true);
+            } else if (*seen == 255 || model::batch_capture_held().load(std::memory_order_relaxed)) {
+                ++draft_graph_misses_;
+                emit_draft(true);
+            } else if (*seen < 3) {
+                // Only capture after a steady-state composition repeats 4 times so transient ramp/tail
+                // compositions never pay ~25 ms of graph-capture overhead.
+                ++(*seen);
+                ++draft_graph_misses_;
+                emit_draft(true);
+            } else {
+                ++draft_graph_misses_;
+                ++draft_graph_captures_;
+                core::CapturedGraph fresh;
+                if (!fresh.begin(st, gerr)) return {model::Status::Error, "inkling2: dspark graph: " + gerr};
+                try {
+                    emit_draft(true);
+                } catch (...) {
+                    cudaGraph_t dropped = nullptr;
+                    cudaStreamEndCapture(st, &dropped);
+                    if (dropped) cudaGraphDestroy(dropped);
+                    cudaGetLastError();
+                    throw;
+                }
+                if (!fresh.end(st, gerr)) {
+                    if (fresh.status() != cudaErrorMemoryAllocation)
+                        return {model::Status::Error, "inkling2: dspark graph: " + gerr};
+                    (void) cudaGetLastError();
+                    *seen = 255;
+                    emit_draft(true);
+                } else {
+                    if (!draft_graphs_.insert(std::move(gkey), std::move(fresh)).launch(st, gerr))
+                        return {model::Status::Error, "inkling2: dspark graph: " + gerr};
+                }
             }
         }
-        cudaMemcpyAsync(ids_h_, ids_d_, (size_t) B * kDsBlock * 4, cudaMemcpyDeviceToHost, st);
-        cudaMemcpyAsync(conf_h_, conf_d_, (size_t) B * kDsBlock * 4, cudaMemcpyDeviceToHost, st);
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("inkling2: the drafter: ") + e.what()};
     }

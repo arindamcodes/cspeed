@@ -340,21 +340,27 @@ DsHead DsparkWeights::head_args() const {
 
 uint64_t dspark_tap_bytes(int tap_rows) { return 4ull * (uint64_t) std::max(tap_rows, kSlice) * kE * 4; }
 
-uint64_t dspark_session_bytes(const Pack& pack) {
+uint64_t dspark_session_bytes(const Pack& pack, bool paged_ring, bool int8) {
     if (pack.dflash2.present) return dflash2_session_bytes(pack);
     const DsparkGeometry& d = pack.dspark;
     if (!d.present) return 0;
     const uint64_t E = kE;
     uint64_t n = (kFrRing * E + 3 * kDsRank + E + kDsBlock) * 4 + 4096;
-    for (int l = 0; l < d.n_layers; ++l)
-        if (d.swa[(size_t) l]) n += 2ull * (uint64_t) ring_cells(d) * kKV * 2;
+    for (int l = 0; l < d.n_layers; ++l) {
+        if (d.swa[(size_t) l]) {
+            n += 2ull * (uint64_t) ring_cells(d) * kKV * 2;
+        } else if (paged_ring) {
+            const uint64_t cap = (uint64_t) paged_full_ring_cells();
+            n += int8 ? 2ull * cap * ((uint64_t) kKV + kKvScaleBytes) : 2ull * cap * kKV * 2;
+        }
+    }
     return n;
 }
 
-uint64_t dspark_pool_bytes(const Pack& pack, int64_t positions, uint64_t gran, bool int8) {
+uint64_t dspark_pool_bytes(const Pack& pack, int64_t positions, uint64_t gran, bool int8, bool paged_ring) {
     if (pack.dflash2.present) return dflash2_pool_bytes(pack, positions, gran);
     const DsparkGeometry& d = pack.dspark;
-    if (!d.present) return 0;
+    if (!d.present || paged_ring) return 0;
     // a full layer's arrays: fp16 K and V, or int8 K and V codes and their scales (DsparkHook::init)
     const uint64_t cells = (uint64_t) full_cells(positions);
     const auto whole = [&](uint64_t b) { return (b + gran - 1) / gran * gran; };

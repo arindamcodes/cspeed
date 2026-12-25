@@ -47,6 +47,7 @@ bool Session::upload_block_table(std::string& err) {
         }
         stream_dirty_ = true;
     }
+    if (first_diff < uploaded_bt_.size() || (uploaded_bt_.size() < 8 && host_bt_.size() >= 8)) ++bt_prefix_gen_;
     uploaded_bt_ = host_bt_;
     return true;
 }
@@ -221,7 +222,8 @@ bool Session::trim_to(int64_t keep) {
         if (keep <= 0) {
             m_.paged_mgr()->release_sequence(seq_id_);
             host_bt_.clear();
-        uploaded_bt_.clear();
+            uploaded_bt_.clear();
+            ++bt_prefix_gen_;
         } else {
             std::vector<int32_t> new_bt;
             m_.paged_mgr()->trim_sequence(seq_id_, keep, new_bt);
@@ -351,6 +353,7 @@ bool Session::restart_positions(int64_t positions, int64_t at) {
         m_.paged_mgr()->release_sequence(seq_id_);
         host_bt_.clear();
         uploaded_bt_.clear();
+        ++bt_prefix_gen_;
         hist_.clear();
         backed_ = 0;
     }
@@ -631,7 +634,6 @@ model::Result Session::paged_prefix_restore(const int32_t* tokens, int64_t prefi
     if (!ensure_positions(prefix_tokens, err, prefix_tokens)) return grow_failed(err);
 
     const core::OnDevice on(m_.device());
-    cudaStreamSynchronize(stream_);
     core::RunningState rs;
     if (model::Result rr = running_state(prefix_tokens, /*save=*/false, rs); !rr.ok()) return rr;
     if (rs.regions.size() != hdr.n_regions)
@@ -641,6 +643,8 @@ model::Result Session::paged_prefix_restore(const int32_t* tokens, int64_t prefi
     if (off + hdr.head_bytes > buf.size()) return {model::Status::Error, "inkling2 paged-kv: truncated snapshot head"};
     const uint8_t* head_ptr = hdr.head_bytes > 0 ? buf.data() + off : nullptr;
     off += hdr.head_bytes;
+    size_t total_reg_bytes = 0;
+    std::vector<size_t> reg_src_off(hdr.n_regions, 0);
     for (uint32_t i = 0; i < hdr.n_regions; ++i) {
         uint64_t rbytes = 0;
         if (off + sizeof(rbytes) > buf.size()) return {model::Status::Error, "inkling2 paged-kv: truncated region header"};
@@ -648,9 +652,32 @@ model::Result Session::paged_prefix_restore(const int32_t* tokens, int64_t prefi
         off += sizeof(rbytes);
         if (rbytes != rs.regions[i].bytes || off + rbytes > buf.size())
             return {model::Status::Error, "inkling2 paged-kv: snapshot region size mismatch"};
-        if (basalt::core::device_copy(rs.regions[i].dev, buf.data() + off, (size_t) rbytes, cudaMemcpyHostToDevice) != cudaSuccess)
-            return {model::Status::Error, "inkling2 paged-kv: uploading boundary ring state failed"};
+        reg_src_off[i] = off;
+        total_reg_bytes += (size_t) rbytes;
         off += (size_t) rbytes;
+    }
+    {
+        const std::lock_guard<std::mutex> stage_lk(sh_->snap_stage_mu);
+        uint8_t* stage = sh_->ensure_snap_stage(total_reg_bytes);
+        if (stage) {
+            size_t soff = 0;
+            for (uint32_t i = 0; i < hdr.n_regions; ++i) {
+                const size_t rb = rs.regions[i].bytes;
+                std::memcpy(stage + soff, buf.data() + reg_src_off[i], rb);
+                if (cudaMemcpyAsync(rs.regions[i].dev, stage + soff, rb, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+                    return {model::Status::Error, "inkling2 paged-kv: async uploading boundary ring state failed"};
+                soff += rb;
+            }
+            if (cudaStreamSynchronize(stream_) != cudaSuccess)
+                return {model::Status::Error, "inkling2 paged-kv: syncing boundary ring state upload failed"};
+        } else {
+            cudaStreamSynchronize(stream_);
+            for (uint32_t i = 0; i < hdr.n_regions; ++i) {
+                if (basalt::core::device_copy(rs.regions[i].dev, buf.data() + reg_src_off[i], rs.regions[i].bytes,
+                                              cudaMemcpyHostToDevice) != cudaSuccess)
+                    return {model::Status::Error, "inkling2 paged-kv: uploading boundary ring state failed"};
+            }
+        }
     }
     if (model::Result rr = running_restored(prefix_tokens, head_ptr); !rr.ok()) return rr;
 
@@ -708,18 +735,34 @@ model::Result Session::paged_prefix_restore(const int32_t* tokens, int64_t prefi
 
 void Session::paged_prefix_commit(const int32_t* tokens, int64_t n_tokens) {
     if (!m_.paged_kv() || !m_.paged_mgr() || !tokens || stale_ || m_.wedged()) return;
-    const int64_t pos = (n_tokens / kKvBlockSize) * kKvBlockSize;
+    const int64_t avail = std::min<int64_t>(n_tokens, (int64_t) hist_.size());
+    const int64_t pos = (avail / kKvBlockSize) * kKvBlockSize;
     if (pos < kKvBlockSize || pos > (int64_t) hist_.size() || (int64_t) hist_.size() - pos > kWindowRows) return;
+    // Fast path: if this exact prefix already has a BoundarySnapshot in the Radix Trie, skip GPU->Host DMA
+    // and only deduplicate/commit blocks in memory (~10 us vs ~5-200 ms).
+    if (m_.paged_mgr()->has_snapshot(tokens, pos)) {
+        m_.paged_mgr()->commit_prefix(seq_id_, tokens, pos, nullptr);
+        std::vector<int32_t> canon_bt = m_.paged_mgr()->block_table(seq_id_);
+        if (canon_bt != host_bt_) {
+            host_bt_ = std::move(canon_bt);
+            std::string dummy;
+            (void) upload_block_table(dummy);
+        }
+        return;
+    }
     const core::OnDevice on(m_.device());
-    cudaStreamSynchronize(stream_);
 
     core::RunningState rs;
     if (!running_state(pos, /*save=*/true, rs).ok()) return;
     std::vector<core::ConversationKv> dkv;
     if (dspark_.on() && !dspark_.save_cells(dkv, pos, stream_)) return;
 
+    size_t total_reg_bytes = 0;
     size_t total = sizeof(PagedSnapHeader) + rs.head.size();
-    for (const auto& reg : rs.regions) total += sizeof(uint64_t) + reg.bytes;
+    for (const auto& reg : rs.regions) {
+        total_reg_bytes += reg.bytes;
+        total += sizeof(uint64_t) + reg.bytes;
+    }
     for (const auto& item : dkv) total += sizeof(PagedSnapKvHeader) + item.k.size() + item.v.size() + item.k_scale.size() + item.v_scale.size();
 
     auto payload = std::make_shared<std::vector<uint8_t>>(total);
@@ -736,12 +779,35 @@ void Session::paged_prefix_commit(const int32_t* tokens, int64_t n_tokens) {
         std::memcpy(dst + off, rs.head.data(), rs.head.size());
         off += rs.head.size();
     }
-    for (const auto& reg : rs.regions) {
-        const uint64_t rb = (uint64_t) reg.bytes;
-        std::memcpy(dst + off, &rb, sizeof(rb));
-        off += sizeof(rb);
-        if (basalt::core::device_copy(dst + off, reg.dev, reg.bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return;
-        off += reg.bytes;
+    {
+        const std::lock_guard<std::mutex> stage_lk(sh_->snap_stage_mu);
+        uint8_t* stage = sh_->ensure_snap_stage(total_reg_bytes);
+        if (stage) {
+            size_t soff = 0;
+            for (const auto& reg : rs.regions) {
+                if (cudaMemcpyAsync(stage + soff, reg.dev, reg.bytes, cudaMemcpyDeviceToHost, stream_) != cudaSuccess) return;
+                soff += reg.bytes;
+            }
+            if (cudaStreamSynchronize(stream_) != cudaSuccess) return;
+            soff = 0;
+            for (const auto& reg : rs.regions) {
+                const uint64_t rb = (uint64_t) reg.bytes;
+                std::memcpy(dst + off, &rb, sizeof(rb));
+                off += sizeof(rb);
+                std::memcpy(dst + off, stage + soff, reg.bytes);
+                off += reg.bytes;
+                soff += reg.bytes;
+            }
+        } else {
+            cudaStreamSynchronize(stream_);
+            for (const auto& reg : rs.regions) {
+                const uint64_t rb = (uint64_t) reg.bytes;
+                std::memcpy(dst + off, &rb, sizeof(rb));
+                off += sizeof(rb);
+                if (basalt::core::device_copy(dst + off, reg.dev, reg.bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+                off += reg.bytes;
+            }
+        }
     }
     for (const auto& item : dkv) {
         PagedSnapKvHeader kh;

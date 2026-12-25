@@ -381,6 +381,38 @@ PrefixMatch PagedKVCacheManager::match_prefix(const int32_t* tokens, int64_t n_t
     return res;
 }
 
+bool PagedKVCacheManager::has_snapshot(const int32_t* tokens, int64_t pos) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    const int B = cfg_.block_size;
+    if (!cfg_.enable_prefix_cache || !tokens || pos <= 0 || (pos % B) != 0) return false;
+    int32_t cur = 0;
+    int64_t done = 0;
+    uint64_t cur_hash = nodes_[0].end_hash;
+    while (done < pos) {
+        const uint64_t bh = hash_block(cur_hash, tokens + done, B);
+        const int32_t cid = find_child(nodes_[(size_t) cur], bh, tokens + done);
+        if (cid < 0) return false;
+        const RadixNode& child = nodes_[(size_t) cid];
+        const int32_t child_blks = (int32_t) child.blocks.size();
+        const int32_t want_blks = (int32_t) ((pos - done) / B);
+        const int32_t take = std::min(child_blks, want_blks);
+        for (int32_t b = 0; b < take; ++b) {
+            const int64_t off = (int64_t) b * B;
+            if (std::memcmp(child.tokens.data() + off, tokens + done + off, (size_t) B * sizeof(int32_t)) != 0)
+                return false;
+            cur_hash = hash_block(cur_hash, tokens + done + off, B);
+        }
+        const int64_t take_toks = (int64_t) take * B;
+        done += take_toks;
+        if (done == pos) {
+            auto it = child.snapshots.find(take_toks);
+            return it != child.snapshots.end() && it->second.payload != nullptr;
+        }
+        cur = cid;
+    }
+    return false;
+}
+
 void PagedKVCacheManager::release_sequence_locked(int32_t seq_id) {
     auto it = seqs_.find(seq_id);
     if (it == seqs_.end()) return;

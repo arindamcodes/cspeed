@@ -24,6 +24,25 @@ Shared::~Shared() {
     if (hand) cudaFreeHost(hand);
     if (seg_c_h) cudaFreeHost(seg_c_h);
     if (cascade_h) cudaFreeHost(cascade_h);
+    if (snap_stage_h) cudaFreeHost(snap_stage_h);
+}
+
+uint8_t* Shared::ensure_snap_stage(size_t bytes) {
+    if (bytes <= snap_stage_cap && snap_stage_h) return snap_stage_h;
+    if (snap_stage_h) {
+        cudaFreeHost(snap_stage_h);
+        snap_stage_h = nullptr;
+        snap_stage_cap = 0;
+    }
+    const size_t alloc_b = std::max<size_t>(bytes, 16);
+    void* p = nullptr;
+    if (cudaHostAlloc(&p, alloc_b, cudaHostAllocDefault) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    snap_stage_h = static_cast<uint8_t*>(p);
+    snap_stage_cap = alloc_b;
+    return snap_stage_h;
 }
 
 bool Shared::init(InklingModel& m, cudaStream_t stream, int max_pulls, std::string& err) {
@@ -45,7 +64,7 @@ bool Shared::init(InklingModel& m, cudaStream_t stream, int max_pulls, std::stri
     if (!(cpu = CpuExperts::make(m, err)) && !err.empty()) return false;
     if (m.sessions() > 1 && m.dspark()) {
         ds_batch = std::make_unique<DsparkBatch>();
-        if (!ds_batch->init(m.dspark(), m.sessions(), max_rows, max_rows, tap, m.context(), err))
+        if (!ds_batch->init(m.dspark(), m.sessions(), max_rows, max_rows, tap, m.context(), err, m.dspark_paged_ring()))
             return false;
     }
     prompt = make_prompt(m, stream, err);   // PROMPT HOOK
@@ -390,7 +409,7 @@ bool Session::init(std::string& err) {
         return false;
     }
     if (!dspark_.init(m_.dspark(), g_, m_.context(), call_rows, sh_->tap, m_.flags().diag_dump,   // DSPARK HOOKS
-                      m_.dspark_kv_int8(), err))
+                      m_.dspark_kv_int8(), err, m_.dspark_paged_ring()))
         return false;
     count_backed();
     if (heat_tally_) sh_->heat_sessions.push_back(this);

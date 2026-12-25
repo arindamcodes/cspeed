@@ -89,7 +89,7 @@ void* DsparkHook::dev(size_t bytes, bool& ok) {
 }
 
 bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context, int tap_rows, float* tap, const std::string& dump,
-                      bool int8, std::string& err) {
+                      bool int8, std::string& err, bool paged_ring) {
     if (!w) return true;
     if (w->df2) {
         tap_rows_ = std::max(tap_rows, kSlice);
@@ -100,7 +100,8 @@ bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context
     }
     const DsparkGeometry& d = w->geo;
     const size_t E = kE;
-    const auto* scr = w->ensure_shared_scratch(context, err);
+    const int64_t scr_ctx = paged_ring ? std::max(ring_cells(d), paged_full_ring_cells()) : context;
+    const auto* scr = w->ensure_shared_scratch(scr_ctx, err);
     if (!scr) return false;
     bool ok = true;
     {
@@ -110,8 +111,13 @@ bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context
                       align256(E * 4) + align256(2 * 4) + align256(sizeof(DsDrawMeta)) +
                       2 * align256((size_t) kDsDrafts * kDsQMax * 4);
         for (int l = 0; l < d.n_layers; ++l) {
-            const bool ring = d.swa[(size_t) l];
-            if (ring) need += 2 * align256((size_t) ring_cells(d) * kKV * 2);
+            if (d.swa[(size_t) l]) {
+                need += 2 * align256((size_t) ring_cells(d) * kKV * 2);
+            } else if (paged_ring) {
+                const size_t cap = (size_t) paged_full_ring_cells();
+                if (int8) need += 2 * align256(cap * kKV) + 2 * align256(cap * kKvScaleBytes);
+                else need += 2 * align256(cap * kKV * 2);
+            }
         }
         if (!dump.empty()) need += align256((size_t) kDsDrafts * (size_t) w->n_vocab * 4);
         void* slab = nullptr;
@@ -140,9 +146,11 @@ bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context
     cache_.assign((size_t) d.n_layers, Cache{});
     for (int l = 0; l < d.n_layers; ++l) {
         Cache& c = cache_[(size_t) l];
-        c.ring = d.swa[(size_t) l];
-        c.cap = c.ring ? ring_cells(d) : full_cells(context);
-        const bool q8 = int8 && !c.ring;
+        const bool swa = d.swa[(size_t) l];
+        c.ring = swa || paged_ring;
+        c.window = swa ? (int64_t) d.window : (paged_ring ? kDsPagedFullWindow : 0);
+        c.cap = swa ? ring_cells(d) : (paged_ring ? paged_full_ring_cells() : full_cells(context));
+        const bool q8 = int8 && !swa;
         // K and V, or the int8 codes and their scales; a full layer's range reserved, backed as the target's caches grow
         const uint64_t cell[4] = {q8 ? (uint64_t) kKV : 2ull * kKV, q8 ? (uint64_t) kKV : 2ull * kKV, kKvScaleBytes, kKvScaleBytes};
         void* buf[4] = {};
@@ -529,7 +537,7 @@ model::Result DsparkHook::draft_begin(int32_t anchor, int64_t pos, int n, void* 
             if (k > 0) {
                 const Cache& c = cache_[(size_t) k - 1];
                 // a sliding-window layer sees its window before the block, the full one every position, and both the block
-                const int64_t window = c.ring ? (int64_t) d.window + 1 : pos + kDsBlock;
+                const int64_t window = c.ring ? c.window + 1 : pos + kDsBlock;
                 // the splits from the cells the block reads, not from the scratch's capacity (this call is not captured): a
                 // short context runs few splits; the drafts only shape the speed
                 const int64_t cells = pos + kDsBlock - std::max<int64_t>(0, pos - window + 1) + 64;
@@ -633,8 +641,11 @@ model::Result DsparkHook::draft_end(int32_t* ids, float* conf, int max_n, int& n
 size_t DsparkHook::running_bytes() const {
     if (df2_) return df2_->running_bytes();
     size_t n = fr_ ? (size_t) kFrRing * kE * sizeof(float) : 0;
-    for (const Cache& c : cache_)
-        if (c.ring) n += 2 * (size_t) c.cap * kKV * 2;
+    for (const Cache& c : cache_) {
+        if (!c.ring) continue;
+        if (c.q8.k) n += 2 * (size_t) c.cap * ((size_t) kKV + kKvScaleBytes);
+        else n += 2 * (size_t) c.cap * kKV * 2;
+    }
     return n;
 }
 
@@ -646,8 +657,15 @@ void DsparkHook::running_state(int64_t pos, bool save, core::RunningState& st) c
     if (fr_) st.regions.push_back({fr_, (size_t) kFrRing * kE * sizeof(float)});
     for (const Cache& c : cache_) {
         if (!c.ring) continue;
-        st.regions.push_back({c.k, (size_t) c.cap * kKV * 2});
-        st.regions.push_back({c.v, (size_t) c.cap * kKV * 2});
+        if (c.q8.k) {
+            st.regions.push_back({c.q8.k, (size_t) c.cap * kKV});
+            st.regions.push_back({c.q8.v, (size_t) c.cap * kKV});
+            st.regions.push_back({c.q8.ks, (size_t) c.cap * kKvScaleBytes});
+            st.regions.push_back({c.q8.vs, (size_t) c.cap * kKvScaleBytes});
+        } else {
+            st.regions.push_back({c.k, (size_t) c.cap * kKV * 2});
+            st.regions.push_back({c.v, (size_t) c.cap * kKV * 2});
+        }
     }
 }
 

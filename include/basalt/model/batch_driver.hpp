@@ -50,9 +50,9 @@ struct BatchView {
 /// shared forward scratch; sessions that return the same one batch together.
 struct BatchShared {
     /// The graphs kept: kGraphsPerSlot a slot, up to kGraphs (what a start charges for them is graph_cap(slots) x a graph's bytes).
-    static constexpr size_t kGraphs = 128;
+    static constexpr size_t kGraphs = 256;
     static constexpr size_t kGraphsPerSlot = 16;
-    static constexpr size_t kSeen = 256;
+    static constexpr size_t kSeen = 512;
     static constexpr size_t graph_cap(int slots) { return std::min<size_t>(kGraphs, kGraphsPerSlot * (size_t) (slots > 1 ? slots : 1)); }
     /// The start's slot count: every model sets it where it makes its sessions (before the first window).
     void set_slots(int slots) { graphs.set_cap(graph_cap(slots)); }

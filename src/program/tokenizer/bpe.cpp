@@ -276,6 +276,9 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     memo_used_ = 0;
     memo_keys_.clear();
     memo_ids_.clear();
+    prefix_cache_.clear();
+    prefix_cache_bytes_ = 0;
+    prefix_cache_clock_ = 0;
     std::fill(byte_id_, byte_id_ + 256, -1);
     std::fill(spm_ascii_, spm_ascii_ + 128, -1);
     spm_space_id_ = -1;
@@ -865,6 +868,77 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
             plain_count = plain_spans_.size();
         }
     }
+
+    // Exact literal-boundary prefix cache: reuse tokenized prefixes ending right after a special-token literal
+    // (e.g. <|im_end|>, <|im_start|>). Verified byte-for-byte with plain-span, cut, and greedy-longest-literal checks
+    // so the output is 100% bitwise identical to encoding from byte 0.
+    constexpr size_t kPrefixMinBytes = 512;
+    constexpr size_t kPrefixHeadBytes = 128;
+    constexpr size_t kPrefixCacheMaxEntries = 256;
+    constexpr size_t kPrefixCacheMaxBytes = 128ull << 20;
+    size_t best_hit_idx = SIZE_MAX;
+    size_t best_hit_len = 0;
+    size_t best_hit_tok = 0;
+    const bool cache_eligible = !set.lits.empty() && n >= kPrefixMinBytes;
+    const uint64_t head_hash = cache_eligible ? hash_bytes(text.data(), kPrefixHeadBytes) : 0;
+    if (cache_eligible && !prefix_cache_.empty()) {
+        auto plain_prefix_matches = [&](const std::vector<Span>& ep, size_t blen) -> bool {
+            size_t i = 0, j = 0;
+            while (i < plain_count && plain_spans[i].end <= blen) ++i;
+            if (i < plain_count && plain_spans[i].begin < blen) return false;  // span crosses boundary
+            while (j < ep.size() && ep[j].end <= blen) ++j;
+            if (i != j) return false;
+            for (size_t k = 0; k < i; ++k)
+                if (plain_spans[k].begin != ep[k].begin || plain_spans[k].end != ep[k].end) return false;
+            return true;
+        };
+        auto cuts_prefix_matches = [&](const std::vector<size_t>& ec, size_t blen) -> bool {
+            size_t i = 0, j = 0;
+            while (i < cuts.size() && cuts[i] < blen) ++i;
+            while (j < ec.size() && ec[j] < blen) ++j;
+            if (i != j) return false;
+            for (size_t k = 0; k < i; ++k)
+                if (cuts[k] != ec[k]) return false;
+            return true;
+        };
+        auto literal_still_exact = [&](size_t hit_at, size_t blen) -> bool {
+            const size_t want_len = blen - hit_at;
+            for (uint32_t idx : set.by_first[(uint8_t) text[hit_at]]) {
+                const Literal& lit = set.lits[idx];
+                if (lit.text.size() <= n - hit_at &&
+                    std::memcmp(text.data() + hit_at, lit.text.data(), lit.text.size()) == 0) {
+                    return lit.text.size() == want_len;
+                }
+            }
+            return false;
+        };
+        for (size_t ei = 0; ei < prefix_cache_.size(); ++ei) {
+            const PrefixEntry& e = prefix_cache_[ei];
+            if (e.parse_special != parse_special || e.head_hash != head_hash) continue;
+            // Scan boundaries from longest to shortest so the first full match is the deepest hit in this entry.
+            for (size_t bi = e.boundaries.size(); bi-- > 0;) {
+                const PrefixBoundary& b = e.boundaries[bi];
+                if (b.byte_len <= best_hit_len || b.byte_len > n) continue;
+                if (std::memcmp(text.data() + b.byte_len - 8, e.text.data() + b.byte_len - 8, 8) != 0) continue;
+                if (!plain_prefix_matches(e.plain, b.byte_len)) continue;
+                if (!cuts_prefix_matches(e.cuts, b.byte_len)) continue;
+                if (std::memcmp(text.data(), e.text.data(), b.byte_len) != 0) continue;
+                if (!literal_still_exact(b.hit_at, b.byte_len)) continue;
+                best_hit_idx = ei;
+                best_hit_len = b.byte_len;
+                best_hit_tok = b.tok_count;
+                break;
+            }
+        }
+        if (best_hit_idx != SIZE_MAX) {
+            PrefixEntry& e = prefix_cache_[best_hit_idx];
+            e.used = ++prefix_cache_clock_;
+            out.assign(e.ids.begin(), e.ids.begin() + (std::ptrdiff_t) best_hit_tok);
+            pos = scan = best_hit_len;
+        }
+    }
+
+    std::vector<PrefixBoundary> new_boundaries;
     size_t plain_idx = 0;
     while (scan < n && !set.lits.empty()) {
         // the next position at which a literal starts
@@ -899,8 +973,50 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
         if (at > pos && !encode_run(pos, at)) return false;
         out.push_back(hit->id);
         pos = end;
+        if (cache_eligible && end >= kPrefixMinBytes) {
+            bool crosses_plain = false;
+            for (size_t pi = plain_idx; pi < plain_count && plain_spans[pi].begin < end; ++pi) {
+                if (plain_spans[pi].end > end) { crosses_plain = true; break; }
+            }
+            if (!crosses_plain) new_boundaries.push_back({at, end, out.size()});
+        }
     }
     if (pos < n && !encode_run(pos, n)) return false;
+
+    if (cache_eligible && !new_boundaries.empty() && new_boundaries.back().byte_len >= best_hit_len + 256) {
+        const size_t max_end = new_boundaries.back().byte_len;
+        const size_t max_tok = new_boundaries.back().tok_count;
+        PrefixEntry ne;
+        ne.parse_special = parse_special;
+        ne.head_hash = head_hash;
+        ne.used = ++prefix_cache_clock_;
+        ne.text.assign(text.data(), max_end);
+        ne.ids.assign(out.begin(), out.begin() + (std::ptrdiff_t) max_tok);
+        for (size_t i = 0; i < plain_count && plain_spans[i].end <= max_end; ++i) ne.plain.push_back(plain_spans[i]);
+        for (size_t c : cuts) {
+            if (c < max_end) ne.cuts.push_back(c);
+            else break;
+        }
+        if (best_hit_idx != SIZE_MAX) {
+            for (const PrefixBoundary& b : prefix_cache_[best_hit_idx].boundaries) {
+                if (b.byte_len <= best_hit_len) ne.boundaries.push_back(b);
+            }
+        }
+        ne.boundaries.insert(ne.boundaries.end(), new_boundaries.begin(), new_boundaries.end());
+        const size_t eb = ne.bytes();
+        if (eb <= kPrefixCacheMaxBytes / 2) {
+            while (!prefix_cache_.empty() &&
+                   (prefix_cache_.size() >= kPrefixCacheMaxEntries || prefix_cache_bytes_ + eb > kPrefixCacheMaxBytes)) {
+                size_t vic = 0;
+                for (size_t i = 1; i < prefix_cache_.size(); ++i)
+                    if (prefix_cache_[i].used < prefix_cache_[vic].used) vic = i;
+                prefix_cache_bytes_ -= prefix_cache_[vic].bytes();
+                prefix_cache_.erase(prefix_cache_.begin() + (std::ptrdiff_t) vic);
+            }
+            prefix_cache_bytes_ += eb;
+            prefix_cache_.push_back(std::move(ne));
+        }
+    }
     return true;
 }
 

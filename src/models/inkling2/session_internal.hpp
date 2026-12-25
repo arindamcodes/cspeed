@@ -148,8 +148,24 @@ struct Shared {
     SegCaches* seg_c_h = nullptr;               // pinned host staging mirror for seg_c_d_ [visits][kWindowSegsMax]
     CascadePlan* cascade_h = nullptr;           // pinned host staging mirror for cascade_d_
     std::vector<const void*> last_seg_ss;       // cached session list already resident in seg_c_d_
+    std::vector<uint64_t> last_bt_gens;         // cached per-session bt_prefix_gen_ for O(1) CascadePlan reuse
+    struct CachedCluster {
+        int segs[bk::kWindowSegsMax] = {};
+        int count = 0;
+        int ref_seg = 0;
+        size_t common_blks = 0;
+    };
+    std::vector<CachedCluster> cached_clusters;
+    bool cached_clusters_valid = false;
     CascadePlan last_cascade{};                 // cached CascadePlan already resident in cascade_d_
     bool last_cascade_valid = false;
+    std::vector<bk::SamplerParams> batch_row_params;
+    bool batch_rows_checked = false;
+    bool batch_rows_sampled = false;
+    std::mutex snap_stage_mu;                   // guards reusable pinned host staging buffer for paged-kv snapshots
+    uint8_t* snap_stage_h = nullptr;
+    size_t snap_stage_cap = 0;
+    uint8_t* ensure_snap_stage(size_t bytes);
     std::vector<std::pair<int, void*>> bufs;   // (device, allocation)
     // session.cpp
     ~Shared();
@@ -199,6 +215,7 @@ public:
     // session's scratch and stream. Each conversation keeps its caches and rings (the kernels take them per segment), its
     // drafter's context, its logits and its draws; a row gives the bits it gives in its own window.
     int batch_rows() const override { return sh_->max_rows; }
+    std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
 
 protected:
     // the hooks of the shared driver (model/batch_driver.hpp)
@@ -218,6 +235,7 @@ protected:
     bool batch_forward(const model::BatchView& v, std::string&) override;
     void batch_take(const model::BatchView& v, int i) override;
     static bool greedy_window(const model::BatchView& v);
+    static bool batch_fused_greedy(const model::BatchView& v);
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
 
 public:
@@ -484,7 +502,8 @@ private:
     int32_t* block_table_h_ = nullptr;
     int32_t block_table_cap_ = 0;
     std::vector<int32_t> host_bt_;
-    std::vector<int32_t> uploaded_bt_;           // incremental block-table upload tracking
+    std::vector<int32_t> uploaded_bt_;
+    uint64_t bt_prefix_gen_ = 0;           // incremental block-table upload tracking
     cudaEvent_t ready_ev_ = nullptr;             // event for non-blocking cross-session stream ordering
     bool stream_dirty_ = true;                   // true if this session queued work on stream_ since last batch
     int32_t shared_prefix_keys_ = 0;             // single-family cascade fallback

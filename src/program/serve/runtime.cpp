@@ -516,6 +516,7 @@ void Runtime::note_state_refused(const char* what, const std::string& why) {
 bool Runtime::slot_turn_checkpoint(int b) {
     BSlot& sl = bs[(size_t) b];
     if (o.prompt_cache <= 0) return true;
+    if (slot_session(b).paged_kv_enabled() && sl.imgs.empty()) return true;
     ckd_finish();   // the save before this one lands first
     ConvCheckpoint c;
     if (!capture_check(slot_session(b), sl.p, ConvCheckpoint::kTurnEnd, sl.ids.data(), sl.imgs, c)) {

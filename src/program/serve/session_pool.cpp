@@ -149,6 +149,25 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     const int active = active_;
     set_active(b >= 0 ? b : 0);
     const int64_t tokens = (int64_t) ids.size();
+    // Under --paged-kv, full-attention KV blocks already live zero-copy in the VRAM Radix Trie and
+    // hybrid running state is preserved via lightweight BoundarySnapshots. Never dump multi-GiB
+    // unshared contiguous KV copies into host RAM's legacy ConversationCache.
+    if (session().paged_kv_enabled() && imgs.empty()) {
+        if (tokens >= 32) session().paged_prefix_commit(ids.data(), tokens);
+        session().kv_trim(0);
+        set_active(active);
+        if (b >= 0) bs[(size_t) b].cached = false;
+        else live_ok = false;
+        ids.clear();
+        imgs.clear();
+        cks.clear();
+        if (b == 0 && slot0_solo()) clear_solo_book();
+        basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens released to paged-kv radix trie in %.1f ms; %s",
+                          who.c_str(), (long long) tokens,
+                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                          sessions_[0]->kv_pool_line().c_str());
+        return true;
+    }
     const size_t est = session().running_bytes() + session().cells_bytes(tokens) + ids.size() * sizeof(int32_t) +
                        imgs.size() * sizeof(ImgKey);
     const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0,

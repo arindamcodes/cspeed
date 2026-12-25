@@ -105,6 +105,25 @@ private:
         int32_t right;
         int32_t result;
     };
+    struct PrefixBoundary {
+        size_t hit_at = 0;
+        size_t byte_len = 0;
+        size_t tok_count = 0;
+    };
+    struct PrefixEntry {
+        bool parse_special = false;
+        uint64_t head_hash = 0;
+        uint64_t used = 0;
+        std::string text;
+        std::vector<int32_t> ids;
+        std::vector<Span> plain;
+        std::vector<size_t> cuts;
+        std::vector<PrefixBoundary> boundaries;
+        size_t bytes() const {
+            return text.size() + ids.size() * sizeof(int32_t) + plain.size() * sizeof(Span) +
+                   cuts.size() * sizeof(size_t) + boundaries.size() * sizeof(PrefixBoundary);
+        }
+    };
 
     int32_t find_merge(int32_t left, int32_t right, uint32_t& rank) const;
     void merge_scan(int32_t* sym, size_t count, std::vector<int32_t>& out) const;
@@ -140,6 +159,9 @@ private:
     std::vector<uint8_t> dead_;
     std::vector<HeapItem> heap_;
     std::vector<Span> plain_spans_;
+    std::vector<PrefixEntry> prefix_cache_;
+    size_t prefix_cache_bytes_ = 0;
+    uint64_t prefix_cache_clock_ = 0;
 };
 
 }  // namespace basalt::program
