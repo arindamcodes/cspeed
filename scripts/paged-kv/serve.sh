@@ -62,7 +62,7 @@ if [[ -z "${MODEL_FAMILY:-}" ]]; then
 fi
 
 if [[ "${MODEL_FAMILY}" == "qwen4" ]]; then
-    MODEL_ALIAS="${MODEL_ALIAS:-qwen4-35b-a3b}"
+    MODEL_ALIAS="${MODEL_ALIAS:-cogitx-moe-slm}"
     KV_FORMAT="${KV_FORMAT:-nvfp4}"
     MAX_CONTEXT="${MAX_CONTEXT:-262144}"
     MAX_RUNNING="${MAX_RUNNING:-64}"
