@@ -136,7 +136,8 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     refused = false;
     if (arrays_.empty() || positions <= backed_) return true;
     const std::lock_guard<std::mutex> lk(shared.mu);
-    uint64_t grow = backed_ == 0 ? unmapped_ : 0;
+    const bool charge_unmapped = !unmapped_charged_;
+    uint64_t grow = charge_unmapped ? unmapped_ : 0;
     const uint64_t extra = grow;
     for (size_t i = 0; i < arrays_.size(); ++i) grow += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
     if (!shared.pool.take(grow)) {
@@ -149,9 +150,9 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     bool ok = true;
     size_t done = 0;   // the caches this call grew whole
     for (; done < arrays_.size(); ++done) {
-        const uint64_t before = arrays_[done]->backed();
+        const uint64_t before = arrays_[done]->owned_backed();
         ok = arrays_[done]->ensure(want_bytes(cell_[done], fixed_[done], positions, arrays_[done]->capacity()), keep_free, err, stream, &shared.reservoir);
-        got += arrays_[done]->backed() - before;
+        got += arrays_[done]->owned_backed() - before;
         if (!ok) break;
     }
     if (got + extra < grow) shared.pool.give(grow - got - extra);
@@ -160,44 +161,48 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
         // first back keeps nothing a trim would not reach)
         uint64_t undone = 0;
         for (size_t i = 0; i < done; ++i) {
-            const uint64_t had = arrays_[i]->backed();
+            const uint64_t had = arrays_[i]->owned_backed();
             arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], backed_, arrays_[i]->capacity()), &shared.reservoir);
-            undone += had - arrays_[i]->backed();
+            undone += had - arrays_[i]->owned_backed();
         }
         shared.pool.give(undone);
-        if (backed_ == 0) shared.pool.give(extra);
+        if (charge_unmapped) shared.pool.give(extra);
         refused = true;
         err = "the KV cells could not be mapped (" + err + ")";
         return false;
     }
+    if (charge_unmapped) unmapped_charged_ = true;
     backed_ = positions;
     return true;
 }
 
 void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
-    if (arrays_.empty() || positions >= backed_) return;
+    if (arrays_.empty()) return;
     if (positions < 0) positions = 0;
+    if (positions >= backed_ && positions > 0) return;
     const std::lock_guard<std::mutex> lk(shared.mu);
     uint64_t freed = 0;
     for (size_t i = 0; i < arrays_.size(); ++i) {
-        const uint64_t before = arrays_[i]->backed();
+        const uint64_t before = arrays_[i]->owned_backed();
         arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()), &shared.reservoir);
-        freed += before - arrays_[i]->backed();
+        freed += before - arrays_[i]->owned_backed();
     }
-    shared.pool.give(freed + (positions == 0 ? unmapped_ : 0));
+    const uint64_t give_unmapped = (positions == 0 && unmapped_charged_) ? unmapped_ : 0;
+    if (positions == 0) unmapped_charged_ = false;
+    shared.pool.give(freed + give_unmapped);
     backed_ = positions;
 }
 
 uint64_t PooledKv::backing() const {
     uint64_t n = 0;
-    for (const auto& a : arrays_) n += a->backed();
+    for (const auto& a : arrays_) n += a->owned_backed();
     return n;
 }
 
 uint64_t PooledKv::cell_backing() const {
     uint64_t n = 0;
     for (size_t i = 0; i < arrays_.size(); ++i)
-        if (cell_[i] > 0) n += arrays_[i]->backed();
+        if (cell_[i] > 0) n += arrays_[i]->owned_backed();
     return n;
 }
 
@@ -209,12 +214,12 @@ uint64_t PooledKv::fixed_bytes() const {
 
 uint64_t PooledKv::least_backing() const {
     uint64_t n = 0;
-    for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], 1, arrays_[i]->capacity())) + arrays_[i]->backed();
+    for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], 1, arrays_[i]->capacity())) + arrays_[i]->owned_backed();
     return n + unmapped_;
 }
 
 uint64_t PooledKv::growth(int64_t positions) const {
-    uint64_t n = backed_ == 0 && positions > 0 ? unmapped_ : 0;
+    uint64_t n = !unmapped_charged_ && positions > 0 ? unmapped_ : 0;
     for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
     return n;
 }
@@ -241,6 +246,84 @@ uint64_t PooledKv::position_bytes() const {
     uint64_t n = 0;
     for (uint64_t c : cell_) n += c;
     return n;
+}
+
+int PooledKv::full_array_index() const {
+    for (size_t i = 0; i < arrays_.size(); ++i)
+        if (cell_[i] > 0) return (int) i;
+    return -1;
+}
+
+uint8_t* PooledKv::full_base() const {
+    const int idx = full_array_index();
+    return idx >= 0 ? arrays_[(size_t) idx]->data() : nullptr;
+}
+
+uint64_t PooledKv::full_cell_bytes() const {
+    const int idx = full_array_index();
+    return idx >= 0 ? cell_[(size_t) idx] : 0;
+}
+
+uint64_t PooledKv::full_shared_bytes() const {
+    const int idx = full_array_index();
+    return idx >= 0 ? arrays_[(size_t) idx]->shared_bytes() : 0;
+}
+
+bool PooledKv::unshare_full_from(int64_t pos, SharedKvPool& shared, std::string& err) {
+    const int idx = full_array_index();
+    if (idx < 0) return true;
+    ElasticArray& arr = *arrays_[(size_t) idx];
+    const uint64_t cut = pos > 0 ? (uint64_t) pos * cell_[(size_t) idx] : 0;
+    if (cut >= arr.shared_bytes()) return true;
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    const uint64_t before_owned = arr.owned_backed();
+    if (!arr.unshare_from(cut, err, &shared.reservoir)) return false;
+    const uint64_t after_owned = arr.owned_backed();
+    if (after_owned > before_owned) {
+        (void) shared.pool.take(after_owned - before_owned);
+    } else if (before_owned > after_owned) {
+        shared.pool.give(before_owned - after_owned);
+    }
+    if (backed_ > pos) backed_ = pos;
+    return true;
+}
+
+uint64_t PooledKv::pin_full_prefix(int64_t positions, std::vector<ElasticArray::PinnedExtent>& out, std::string& err) {
+    out.clear();
+    const int idx = full_array_index();
+    if (idx < 0 || positions < 2) return 0;
+    // Leave at least one full position strictly above pinned_end so future writes at >= positions never touch RO extents.
+    const uint64_t limit = (uint64_t) (positions - 1) * cell_[(size_t) idx];
+    return arrays_[(size_t) idx]->pin_prefix(limit, out, err);
+}
+
+uint64_t PooledKv::attach_pinned_full(const std::vector<ElasticArray::PinnedExtent>& pinned, SharedKvPool& shared, std::string& err) {
+    const int idx = full_array_index();
+    if (idx < 0 || pinned.empty()) return 0;
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    ElasticArray& arr = *arrays_[(size_t) idx];
+    const uint64_t before_owned = arr.owned_backed();
+    const uint64_t attached = arr.attach_pinned(pinned, &shared.reservoir, err);
+    const uint64_t after_owned = arr.owned_backed();
+    if (before_owned > after_owned) shared.pool.give(before_owned - after_owned);
+    backed_ = 0;   // force next back(positions) to back fixed/ring/tail cleanly
+    return attached;
+}
+
+uint64_t PooledKv::share_full_prefix_from(PooledKv& src, int64_t positions, SharedKvPool& shared, std::string& err) {
+    const int idx = full_array_index();
+    const int sidx = src.full_array_index();
+    if (idx < 0 || sidx < 0 || positions < 2) return 0;
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    ElasticArray& dst_arr = *arrays_[(size_t) idx];
+    ElasticArray& src_arr = *src.arrays_[(size_t) sidx];
+    const uint64_t before_owned = dst_arr.owned_backed();
+    const uint64_t limit = (uint64_t) (positions - 1) * cell_[(size_t) idx];
+    const uint64_t mapped = dst_arr.share_prefix_from(src_arr, limit, err);
+    const uint64_t after_owned = dst_arr.owned_backed();
+    if (before_owned > after_owned) shared.pool.give(before_owned - after_owned);
+    backed_ = 0;
+    return mapped;
 }
 
 }  // namespace basalt::core

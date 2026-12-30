@@ -68,6 +68,8 @@ static_assert(alignof(CUtensorMap) >= 64, "CUtensorMap lost its alignas: the bui
 
 struct Seg {
     const float* scale;
+    const float* row_scales;
+    float softcap;
     void* dst;
     int64_t ld;
     int rows;
@@ -327,14 +329,145 @@ __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Arg
                 for (int mr = 0; mr < MR; ++mr) {
                     const int r = row0 + wrw * WROW + mr * 8 + 2 * (lane & 3);
                     if (r >= sg.rows) continue;
+                    const float ws0 = sg.row_scales ? __ldg(sg.row_scales + r) : ws;
+                    const float ws1 = sg.row_scales ? __ldg(sg.row_scales + r + 1) : ws;
                     // rounded products, then the add: no contraction into an fma, so the bits do not depend on the instance
-                    float2 v = make_float2(__fmul_rn(__fmul_rn(acc[mt][mr][2 * h], as), ws),
-                                           __fmul_rn(__fmul_rn(acc[mt][mr][2 * h + 1], as), ws));
+                    float2 v = make_float2(__fmul_rn(__fmul_rn(acc[mt][mr][2 * h], as), ws0),
+                                           __fmul_rn(__fmul_rn(acc[mt][mr][2 * h + 1], as), ws1));
                     if (add) v = make_float2(__fadd_rn(res[mr].x, v.x), __fadd_rn(res[mr].y, v.y));
+                    if (sg.softcap > 0.0f) {
+                        const float inv_cap = 1.0f / sg.softcap;
+                        v.x = sg.softcap * tanhf(v.x * inv_cap);
+                        v.y = sg.softcap * tanhf(v.y * inv_cap);
+                    }
                     *reinterpret_cast<float2*>(orow + r) = v;
                 }
             }
     }
+}
+
+// Decode-optimized smaller-tile FP8 TMA GEMM (FP32 output): increases CTA grid by 4x-8x on medium/small batches
+// (rows <= 384, dense projections) to saturate all 188 Blackwell SMs with 2-3 CTAs/SM and identical FP32 reduction order.
+template <int BT_S, int BR_S, int WT_S, int WR_S, int MIN_BLK>
+__global__ void __launch_bounds__(WT_S * WR_S * 32 + 32, MIN_BLK) gemm_kernel_small(const __grid_constant__ Args p) {
+    constexpr int WTOK_S = BT_S / WT_S, WROW_S = BR_S / WR_S;
+    constexpr int MT_S = WTOK_S / 16, MR_S = WROW_S / 8;
+    constexpr int ACT_S = ST * BT_S * BK, W_S = ST * BR_S * BK;
+    extern __shared__ __align__(1024) unsigned char raw[];
+    unsigned char* act = raw;
+    unsigned char* wt = raw + ACT_S;
+    unsigned long long* full = reinterpret_cast<unsigned long long*>(raw + ACT_S + W_S);
+    unsigned long long* empty = full + ST;
+
+    const auto tile = [&](int& si, int& row0, int& tok0) {
+        const int row_tile = blockIdx.x / p.tok_tiles, tok_tile = blockIdx.x - row_tile * p.tok_tiles;
+        si = 0;
+        for (int i = 1; i < p.nseg; ++i)
+            if (row_tile >= p.seg[i].tile0) si = i;
+        row0 = (row_tile - p.seg[si].tile0) * BR_S;
+        tok0 = tok_tile * BT_S;
+    };
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int s = 0; s < ST; ++s) {
+            mb_init(full + s, 1);
+            mb_init(empty + s, WT_S * WR_S);
+        }
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        const bool lead = threadIdx.x == 0;
+        int si, row0, tok0;
+        tile(si, row0, tok0);
+        const TmaDesc* tw = &p.tm[1 + si];
+        const auto issue = [&](int kt) {
+            const int st = kt % ST;
+            mb_wait(empty + st, 1u ^ ((kt / ST) & 1u));
+            if (lead) {
+                mb_expect(full + st, (BT_S + BR_S) * BK);
+                tma2d(act + st * BT_S * BK, &p.tm[0], kt * BK, tok0, full + st);
+                tma2d(wt + st * BR_S * BK, tw, kt * BK, row0, full + st);
+            }
+        };
+        for (int kt = 0; kt < p.k_tiles; ++kt) issue(kt);
+        return;
+    }
+    const int tid = threadIdx.x - 32, lane = tid & 31, warp = tid >> 5, wtk = warp / WR_S, wrw = warp % WR_S;
+    float acc[MT_S][MR_S][4] = {};
+    const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
+    const int b_row = lane & 7, b_col = ((lane >> 3) & 1) * 16;
+    const auto stage = [&](const int st, const unsigned phase) {
+        mb_wait(full + st, phase);
+        const unsigned char* as = act + st * BT_S * BK;
+        const unsigned char* ws = wt + st * BR_S * BK;
+        unsigned af[2][MT_S][4], bf[2][MR_S][2];
+        auto load = [&](int ks, unsigned (&a)[MT_S][4], unsigned (&b)[MR_S][2]) {
+#pragma unroll
+            for (int mt = 0; mt < MT_S; ++mt)
+                ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], su(as + sw(wtk * WTOK_S + mt * 16 + a_row, ks * 32 + a_col)));
+#pragma unroll
+            for (int mr = 0; mr < MR_S; ++mr)
+                ldsm2(b[mr][0], b[mr][1], su(ws + sw(wrw * WROW_S + mr * 8 + b_row, ks * 32 + b_col)));
+        };
+        load(0, af[0], bf[0]);
+#pragma unroll
+        for (int ks = 0; ks < BK / 32; ++ks) {
+            const int slot = ks & 1;
+            if (ks + 1 < BK / 32) load(ks + 1, af[slot ^ 1], bf[slot ^ 1]);
+#pragma unroll
+            for (int mt = 0; mt < MT_S; ++mt)
+#pragma unroll
+                for (int mr = 0; mr < MR_S; ++mr)
+                    mma_e4m3(acc[mt][mr][0], acc[mt][mr][1], acc[mt][mr][2], acc[mt][mr][3], af[slot][mt][0], af[slot][mt][1],
+                             af[slot][mt][2], af[slot][mt][3], bf[slot][mr][0], bf[slot][mr][1]);
+        }
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        __syncwarp();
+        if (lane == 0) mb_arrive(empty + st);
+    };
+    for (int kt = 0; kt < p.k_tiles; kt += 2) {
+        const unsigned phase = (kt / 2) & 1u;
+        stage(0, phase);
+        if (kt + 1 < p.k_tiles) stage(1, phase);
+    }
+    int si, row0, tok0;
+    tile(si, row0, tok0);
+    const Seg sg = p.seg[si];
+    const float ws = sg.scale ? *sg.scale : 1.0f;
+    const bool add = p.epi == (int) Epilogue::Add || p.epi == (int) Epilogue::AddBf16;
+#pragma unroll
+    for (int mt = 0; mt < MT_S; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int tk = tok0 + wtk * WTOK_S + mt * 16 + (lane >> 2) + h * 8;
+            if (tk >= p.ntok) continue;
+            const float as = __ldg(p.a_scale + tk);
+            float* orow = static_cast<float*>(sg.dst) + (int64_t) tk * sg.ld;
+            float2 res[MR_S];
+#pragma unroll
+            for (int mr = 0; mr < MR_S; ++mr) {
+                const int r = row0 + wrw * WROW_S + mr * 8 + 2 * (lane & 3);
+                res[mr] = make_float2(0.0f, 0.0f);
+                if (add && r < sg.rows) res[mr] = __ldcg(reinterpret_cast<const float2*>(orow + r));
+            }
+#pragma unroll
+            for (int mr = 0; mr < MR_S; ++mr) {
+                const int r = row0 + wrw * WROW_S + mr * 8 + 2 * (lane & 3);
+                if (r >= sg.rows) continue;
+                const float ws0 = sg.row_scales ? __ldg(sg.row_scales + r) : ws;
+                const float ws1 = sg.row_scales ? __ldg(sg.row_scales + r + 1) : ws;
+                float2 v = make_float2(__fmul_rn(__fmul_rn(acc[mt][mr][2 * h], as), ws0),
+                                       __fmul_rn(__fmul_rn(acc[mt][mr][2 * h + 1], as), ws1));
+                if (add) v = make_float2(__fadd_rn(res[mr].x, v.x), __fadd_rn(res[mr].y, v.y));
+                if (sg.softcap > 0.0f) {
+                    const float inv_cap = 1.0f / sg.softcap;
+                    v.x = sg.softcap * tanhf(v.x * inv_cap);
+                    v.y = sg.softcap * tanhf(v.y * inv_cap);
+                }
+                *reinterpret_cast<float2*>(orow + r) = v;
+            }
+        }
 }
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
@@ -526,8 +659,18 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         raised[dev].store(true, std::memory_order_release);
     }
     const bool bf16 = epi == Epilogue::StoreBf16 || epi == Epilogue::AddBf16;
+    int64_t total_rows = 0;
+    for (int i = 0; i < nseg; ++i) total_rows += seg[i].rows;
+    const int mode = (!bf16 && rows <= 64 && total_rows <= 16384)
+                         ? 1   // 64x32 small decode tile (8x CTA parallelism for BatchedDrafter / small batch)
+                         : ((!bf16 && rows <= 448 && total_rows <= 16384)
+                                ? 2   // 64x64 decode tile (8x CTA parallelism for 64-user wide decode)
+                                : 0); // 128x256 prefill / 262K head tile
+    const int bt = mode == 0 ? BT : 64;
+    const int br = mode == 0 ? BR : (mode == 1 ? 32 : 64);
+
     Args p{};
-    tmap(&p.tm[0], act, rows, w_cols, BT);
+    tmap(&p.tm[0], act, rows, w_cols, bt);
     int tiles = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
@@ -538,21 +681,28 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                                (long long) w_cols, (long long) s.ld_dst);
             std::exit(1);
         }
-        tmap(&p.tm[1 + i], s.w, s.rows, w_cols, BR);
+        tmap(&p.tm[1 + i], s.w, s.rows, w_cols, br);
         if (bf16) tmap_out(&p.tm_out[i], s.dst, s.rows, rows, s.ld_dst);
-        p.seg[i] = {s.w_scale, s.dst, s.ld_dst, (int) s.rows, tiles};
-        tiles += (int) ((s.rows + BR - 1) / BR);
+        p.seg[i] = {s.w_scale, s.row_scales, s.softcap, s.dst, s.ld_dst, (int) s.rows, tiles};
+        tiles += (int) ((s.rows + br - 1) / br);
     }
     p.a_scale = (const float*) ((const uint8_t*) act + scale_off(rows, w_cols));
     p.nseg = nseg;
     p.ntok = (int) rows;
-    p.tok_tiles = (int) ((rows + BT - 1) / BT);
+    p.tok_tiles = (int) ((rows + bt - 1) / bt);
     p.k_tiles = (int) ((w_cols + BK - 1) / BK);   // a K tail past the tensor reads as zeros
     p.epi = (int) epi;
-    if (bf16)
+    if (mode == 1) {
+        constexpr int kSmem1 = ST * (64 + 32) * BK + (2 * ST) * 8;
+        gemm_kernel_small<64, 32, 2, 1, 3><<<(unsigned) (tiles * p.tok_tiles), 96, kSmem1, (cudaStream_t) stream>>>(p);
+    } else if (mode == 2) {
+        constexpr int kSmem2 = ST * (64 + 64) * BK + (2 * ST) * 8;
+        gemm_kernel_small<64, 64, 2, 2, 2><<<(unsigned) (tiles * p.tok_tiles), 160, kSmem2, (cudaStream_t) stream>>>(p);
+    } else if (bf16) {
         gemm_kernel<true><<<(unsigned) (tiles * p.tok_tiles), NT, SMEM, (cudaStream_t) stream>>>(p);
-    else
+    } else {
         gemm_kernel<false><<<(unsigned) (tiles * p.tok_tiles), NT, SMEM, (cudaStream_t) stream>>>(p);
+    }
     ck("gemm");
 }
 

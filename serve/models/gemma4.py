@@ -37,6 +37,34 @@ OWN_TOKENS = (BOS, EOS, "<pad>", "<|turn>", END_TURN, "<|think|>", CHANNEL, CLOS
 MARK0 = 0xF2500                         # the marks of the dialect's own tokens while a message is rendered
 _NUMBER = re.compile(r"-?\d+(\.\d+)?([eE][+-]?\d+)?")
 _WORDS = {"true": True, "false": False, "null": None}
+_WS = " \t\r\n"
+_JSON_DECODER = json.JSONDecoder()
+
+
+def _skip_ws(s: str, i: int) -> int:
+    n = len(s)
+    while i < n and s[i] in _WS:
+        i += 1
+    return i
+
+
+def _json_string(s: str, i: int):
+    """Parse a standard JSON double-quoted string at `s[i:]`, returning `(value, end)`,
+    `None` if the closing quote has not arrived yet, or raising `ValueError` on malformed escapes."""
+    n = len(s)
+    if i >= n or s[i] != '"':
+        raise ValueError("expected JSON string")
+    j = i + 1
+    while j < n:
+        c = s[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c == '"':
+            val, end = _JSON_DECODER.raw_decode(s, i)
+            return val, end
+        j += 1
+    return None
 
 
 def _colon(s: str, i: int):
@@ -51,16 +79,23 @@ def _colon(s: str, i: int):
 
 
 def _value(s: str, i: int):
-    """(value, end) of the value written at `s[i:]`, or None while the text may still grow into one. A bare value ends
-    before the `,`, `}` or `]` that follows it. Text that cannot be a value is a ValueError."""
+    """(value, end) of the value written at `s[i:]`, or None while the text may still grow into one. Supports both
+    Gemma 4 `<|"|>` strings and standard JSON `"..."` strings (with optional whitespace around structural tokens).
+    A bare value ends before the `,`, `}` or `]` that follows it. Text that cannot be a value is a ValueError."""
+    i = _skip_ws(s, i)
     if i >= len(s):
         return None
     if s.startswith(QUOTE, i):
         j = s.find(QUOTE, i + len(QUOTE))
         return None if j < 0 else (s[i + len(QUOTE):j], j + len(QUOTE))
+    if QUOTE.startswith(s[i:]):
+        return None
+    if s[i] == '"':
+        return _json_string(s, i)
     if s[i] == "[":
-        pos, items = i + 1, []
+        pos, items = _skip_ws(s, i + 1), []
         while True:
+            pos = _skip_ws(s, pos)
             if pos >= len(s):
                 return None
             if s[pos] == "]":
@@ -69,7 +104,7 @@ def _value(s: str, i: int):
             if r is None:
                 return None
             items.append(r[0])
-            pos = r[1]
+            pos = _skip_ws(s, r[1])
             if pos >= len(s):
                 return None
             if s[pos] == ",":
@@ -77,8 +112,9 @@ def _value(s: str, i: int):
             elif s[pos] != "]":
                 raise ValueError("an array item is followed by neither , nor ]")
     if s[i] == "{":
-        pos, obj = i + 1, {}
+        pos, obj = _skip_ws(s, i + 1), {}
         while True:
+            pos = _skip_ws(s, pos)
             if pos >= len(s):
                 return None
             if s[pos] == "}":
@@ -88,11 +124,21 @@ def _value(s: str, i: int):
                 if j < 0:
                     return None
                 key, pos = s[pos + len(QUOTE):j], j + len(QUOTE)
+            elif QUOTE.startswith(s[pos:]):
+                return None
+            elif s[pos] == '"':
+                r = _json_string(s, pos)
+                if r is None:
+                    return None
+                key, pos = r
             else:
                 j = _colon(s, pos)
                 if j is None:
                     return None
-                key, pos = s[pos:j], j
+                key, pos = s[pos:j].strip(), j
+                if not key or any(c in _WS for c in key):
+                    raise ValueError("an object key contains whitespace")
+            pos = _skip_ws(s, pos)
             if pos >= len(s):
                 return None
             if s[pos] != ":":
@@ -101,6 +147,7 @@ def _value(s: str, i: int):
             if r is None:
                 return None
             obj[key], pos = r
+            pos = _skip_ws(s, pos)
             if pos >= len(s):
                 return None
             if s[pos] == ",":
@@ -167,13 +214,18 @@ class Gemma4Parser:
             elif HEAD.startswith(self.buf):
                 return False
             self.fresh = False
-        end = self.buf.find(CLOSE)
-        if end >= 0:
+        tags = (CLOSE, CALL) if self.calls else (CLOSE,)
+        found = [(i, t) for t in tags if (i := self.buf.find(t)) >= 0]
+        if found:
+            end, tag = min(found)
             if end:
                 out.append(Event("reasoning", self.buf[:end]))
-            self.buf, self.state = self.buf[end + len(CLOSE):], "content"
+            if tag == CLOSE:
+                self.buf, self.state = self.buf[end + len(CLOSE):], "content"
+            else:                       # reasoning ended implicitly when a tool call began (matches MAX Gemma4)
+                self.buf, self.state, self.sub = self.buf[end + len(CALL):], "call", "name"
             return True
-        keep = frontend.hold_back(self.buf, (CLOSE,))
+        keep = frontend.hold_back(self.buf, tags)
         if len(self.buf) > keep:
             out.append(Event("reasoning", self.buf[:len(self.buf) - keep]))
             self.buf = self.buf[len(self.buf) - keep:]
@@ -245,18 +297,37 @@ class Gemma4Parser:
                 self._end(out)
             return True
         if sub == "key":
+            ws = _skip_ws(self.buf, 0)
+            if ws:
+                self.buf = self.buf[ws:]
+            if not self.buf:
+                return False
             if self.buf.startswith("}"):
                 self.buf = self.buf[1:]
                 self._end(out)
                 return True
             if self.buf.startswith(QUOTE):
                 j = self.buf.find(QUOTE, len(QUOTE))
-                colon = j + len(QUOTE)
-                if j < 0 or colon >= len(self.buf):
+                if j < 0:
+                    return False
+                colon = _skip_ws(self.buf, j + len(QUOTE))
+                if colon >= len(self.buf):
                     return False
                 key = self.buf[len(QUOTE):j]
             elif QUOTE.startswith(self.buf):
                 return False
+            elif self.buf[0] == '"':
+                try:
+                    r = _json_string(self.buf, 0)
+                except ValueError:
+                    self._close(out)
+                    return True
+                if r is None:
+                    return False
+                key, after_k = r
+                colon = _skip_ws(self.buf, after_k)
+                if colon >= len(self.buf):
+                    return False
             else:
                 try:
                     colon = _colon(self.buf, 0)
@@ -265,13 +336,21 @@ class Gemma4Parser:
                     return True
                 if colon is None:
                     return False
-                key = self.buf[:colon]
+                key = self.buf[:colon].strip()
+                if not key or any(c in _WS for c in key):
+                    self._close(out)
+                    return True
             if self.buf[colon] != ":":
                 self._close(out)
                 return True
             self.key, self.buf, self.sub = key, self.buf[colon + 1:], "value"
             return True
         if sub == "value":
+            ws = _skip_ws(self.buf, 0)
+            if ws:
+                self.buf = self.buf[ws:]
+            if not self.buf:
+                return False
             if self.buf.startswith(QUOTE):
                 self._args(out, ("" if self.first else ",") + _encode_json_str(self.key) + ':"')
                 self.first = False
@@ -310,6 +389,9 @@ class Gemma4Parser:
             self.buf, self.sub = self.buf[end + len(QUOTE):], "after"
             return True
         if sub == "after":
+            ws = _skip_ws(self.buf, 0)
+            if ws:
+                self.buf = self.buf[ws:]
             if not self.buf:
                 return False
             if self.buf[0] == ",":

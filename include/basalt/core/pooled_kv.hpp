@@ -109,11 +109,34 @@ public:
     /// The last back() failed only because the device lacked the memory (nothing was mapped by the failing cache).
     bool out_of_memory() const;
 
+    // ---- Hardware CUDA VMM zero-copy prefix sharing on the first per-position (full-layer) cache array ----
+    /// Index of the first per-position array (full layers), or -1 if none.
+    int full_array_index() const;
+    /// Base device pointer of the full-layer cache array (or nullptr).
+    uint8_t* full_base() const;
+    /// Bytes per position in the full-layer cache array (0 if none).
+    uint64_t full_cell_bytes() const;
+    /// Prefix bytes currently mapped read-only via VMM aliasing on the full-layer cache array.
+    uint64_t full_shared_bytes() const;
+    /// Ensures bytes at or above `pos * full_cell_bytes()` are writable (CoW unshare if overlapping RO prefix).
+    bool unshare_full_from(int64_t pos, SharedKvPool& shared, std::string& err);
+    /// Pins whole VMM extents strictly below `(positions - 1) * full_cell_bytes()` read-only and returns their
+    /// ref-counted handles in `out`. Returns pinned byte length (0 if unsupported or no whole extent fits).
+    uint64_t pin_full_prefix(int64_t positions, std::vector<ElasticArray::PinnedExtent>& out, std::string& err);
+    /// Unmaps the full-layer array and attaches `pinned` extents read-only in one batched VMM call.
+    /// Updates `shared.pool` for any previously owned bytes released and resets `backed_` to `0` so the caller's
+    /// subsequent `back(positions)` backs the writable tail + ring + fixed regions cleanly.
+    uint64_t attach_pinned_full(const std::vector<ElasticArray::PinnedExtent>& pinned, SharedKvPool& shared, std::string& err);
+    /// Zero-copy aliases immutable VMM extents strictly below `(positions - 1) * full_cell_bytes()` from `src`
+    /// into this session's full-layer array. Returns shared byte length.
+    uint64_t share_full_prefix_from(PooledKv& src, int64_t positions, SharedKvPool& shared, std::string& err);
+
 private:
     std::vector<std::unique_ptr<ElasticArray>> arrays_;
     std::vector<uint64_t> cell_, fixed_;   // per array: its bytes a position, or (cell 0) its whole bytes
     int64_t backed_ = 0, stride_ = 0;
     uint64_t unmapped_ = 0;
+    bool unmapped_charged_ = false;
 };
 
 }  // namespace basalt::core

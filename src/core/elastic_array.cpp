@@ -97,6 +97,29 @@ uint64_t ElasticArray::pin_prefix(uint64_t limit_bytes, std::vector<PinnedExtent
 uint64_t ElasticArray::attach_pinned(const std::vector<PinnedExtent>& pinned, KvReservoir* reservoir, std::string& err) {
     if (unusable_ || plain_ || !base_ || pinned.empty()) return 0;
     const OnDevice on_device(device_);
+    // Fast path: if this array already has the exact same pinned RO prefix mapped (e.g. admit_slot reused across
+    // 64 concurrent users sharing the same root), keep those extents mapped and only trim the unshared tail!
+    if (extents_.size() >= pinned.size()) {
+        bool same = true;
+        uint64_t end = 0;
+        for (size_t i = 0; i < pinned.size(); ++i) {
+            const Extent& e = extents_[i];
+            const PinnedExtent& pe = pinned[i];
+            if (e.off != end || pe.off != end || e.bytes != pe.bytes || e.handle != pe.handle || !e.is_alias || !e.shared) {
+                same = false;
+                break;
+            }
+            end += pe.bytes;
+        }
+        if (same && end > 0) {
+            if (backed_ > end) trim(end, reservoir);
+            if (!unusable_ && backed_ == end) {
+                shared_bytes_ = end;
+                if (pinned.front().shared && pinned.front().shared->reservoir) reservoir_ = pinned.front().shared->reservoir;
+                return end;
+            }
+        }
+    }
     trim(0);
     if (unusable_ || backed_ != 0) return 0;
     uint64_t shared_end = 0;

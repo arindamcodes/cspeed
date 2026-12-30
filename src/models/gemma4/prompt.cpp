@@ -57,8 +57,13 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
     size_t one = 0;   // a full layer's cache cell whose keys are its values
     for (int l = 0; l < g.n_layers; ++l)
         if (g.shape(l).one) one = std::max(one, (size_t) g.shape(l).n_kv * g.shape(l).hd);
-    k16_ = one ? c.take<uint16_t>((size_t) context * one) : nullptr;
-    v16_ = one && kv == KvType::F8 ? c.take<uint16_t>((size_t) context * one) : nullptr;
+    const size_t k16_elems = one ? (size_t) context * one : 0;
+    const size_t v16_elems = (one && kv == KvType::F8) ? (size_t) context * one : 0;
+    uint16_t* kv16 = (k16_elems + v16_elems) ? c.take<uint16_t>(k16_elems + v16_elems) : nullptr;
+    k16_ = kv16;
+    v16_ = v16_elems ? (kv16 + k16_elems) : nullptr;
+    kv16_bytes_ = (k16_elems + v16_elems) * sizeof(uint16_t);
+    cascade_plan_d_ = c.take<CascadePlan>(1);
     if (!g.moe()) return;
     const size_t NE = (size_t) g.n_expert, P = C * (size_t) g.n_used, Fe = (size_t) g.n_ff_exp;
     tabs_ = c.take<unsigned long long>((size_t) g.n_layers * NE);
@@ -91,6 +96,7 @@ PromptPath::~PromptPath() {
     if (copy_) cudaStreamDestroy(copy_);
     if (beside_) cudaStreamDestroy(beside_);
     if (staged_) cudaEventDestroy(staged_);
+    if (cascade_plan_h_) cudaFreeHost(cascade_plan_h_);
     if (io_h_) cudaFreeHost(io_h_);
     if (base_) cudaFree(base_);
 }
@@ -98,6 +104,7 @@ PromptPath::~PromptPath() {
 bool PromptPath::init(const Gemma4Model& m, std::string& err) {
     m_ = &m;
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
+        cudaMallocHost((void**) &cascade_plan_h_, sizeof(CascadePlan)) != cudaSuccess ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
         cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreateWithFlags(&copied_[0], cudaEventDisableTiming) != cudaSuccess ||
@@ -124,6 +131,7 @@ void PromptPath::park() {
     if (!base_) return;
     cudaFree(base_);
     base_ = nullptr;
+    gpu_tabs_ready_ = false;
 }
 
 bool PromptPath::unpark(std::string& err) {
@@ -148,6 +156,10 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
     const Geometry& g = m.geo();
     core::ExpertTier* tier = m.tier();
     if (!tier) return true;
+    if (gpu_tabs_ready_ && m.stage_experts() == 0 && !m.experts_off()) {
+        began_ = true;
+        return true;
+    }
     if (!m.experts()->prompt_begin(st, err)) return false;
     // every copy lands (the promotions the last window queued too); with experts off the card, the copies beside the
     // homes give the staging its room
@@ -199,6 +211,7 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
         err = "cannot write the prompt's expert tables";
         return false;
     }
+    if (most == 0 && m.stage_experts() == 0 && !m.experts_off()) gpu_tabs_ready_ = true;
     return true;
 }
 
@@ -233,26 +246,69 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
     cudaEventRecord(staged_, st);
 }
 
-void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced) {
+void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
+                       const PromptCascade* cascade) {
     const Geometry& g = m_->geo();
     stage(tokens, rows, pos0, st);
     embed_rows(m_->embedding(), io_, rows, g.n_embd, g.embed_scale, x_, st);
-    layers(rows, pos0, false, caches, st, paced);
+    layers(rows, pos0, false, caches, st, paced, cascade);
 }
 
 void PromptPath::picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st) {
     stage(nullptr, rows, pos0, st);
     cudaMemcpyAsync(x_, emb, (size_t) rows * m_->geo().n_embd * sizeof(float), cudaMemcpyHostToDevice, st);
-    layers(rows, pos0, true, caches, st);
+    layers(rows, pos0, true, caches, st, false, nullptr);
 }
 
-void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced) {
+void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
+                        const PromptCascade* cascade) {
     const Gemma4Model& m = *m_;
     const Geometry& g = m.geo();
     const int E = g.n_embd;
     const int64_t F = m.n_ff_pad();
     const float eps = g.rms_eps;
     const int32_t* pos = io_ + kChunk;
+    // Fast post-prefix Cascade TC attention when prefilling a short unique tail after a pinned VRAM root prefix.
+    bool use_cascade = false;
+    int cascade_tiles = 0, cascade_prefix_splits = 1, cascade_tail_splits = 1;
+    if (cascade && !span && m.kv_type() == KvType::F8 && cascade->prefix_keys >= 256 && pos0 >= cascade->prefix_keys &&
+        rows > 0 && rows <= kBatchRows && cascade_plan_d_ && cascade_plan_h_ && k16_) {
+        const size_t need_scr = attn_scratch_floats(rows, g.n_head, g.hd_full) * sizeof(float);
+        if (need_scr <= kv16_bytes_) {
+            int full_l = -1;
+            for (int l = 0; l < g.n_layers; ++l)
+                if (!g.swa[(size_t) l] && g.shape(l).one && g.shape(l).hd == 512) {
+                    full_l = l;
+                    break;
+                }
+            if (full_l >= 0 && (size_t) full_l < cascade->k_i8.size() && cascade->k_i8[(size_t) full_l] &&
+                cascade->v_t_fp8[(size_t) full_l]) {
+                const LayerShape fs = g.shape(full_l);
+                const int G = fs.n_head / fs.n_kv;
+                const int pkeys = (int) (std::min<int64_t>(cascade->prefix_keys, pos0) & ~(int64_t) 31);
+                const int tiles = (rows * G + kCascadeBM - 1) / kCascadeBM;
+                if (pkeys >= 256 && tiles <= kMaxCascadeTiles) {
+                    CascadePlan& cp = *cascade_plan_h_;
+                    cp = CascadePlan{};
+                    cp.n_groups = 1;
+                    cp.total_tiles = tiles;
+                    cp.has_independent = 0;
+                    cp.groups[0] = {0, rows, pkeys, 0};
+                    for (int r = 0; r < rows; ++r) cp.row_ids[r] = (int16_t) r;
+                    cp.seg_prefix_keys[0] = pkeys;
+                    for (int t = 0; t < tiles; ++t) cp.tiles[t] = {0, (uint16_t) t};
+                    cudaMemcpyAsync(cascade_plan_d_, &cp, sizeof(CascadePlan), cudaMemcpyHostToDevice, st);
+                    cascade_tiles = tiles;
+                    const int base_ctas = std::max(1, tiles * fs.n_kv);
+                    cascade_prefix_splits = std::clamp(std::max(1, 376 / base_ctas), 1,
+                                                       std::min(kCascadePrefixSplitsMax, std::max(1, pkeys >> 5)));
+                    const int64_t max_tail = (pos0 + rows - 1) - pkeys + 1;
+                    cascade_tail_splits = max_tail <= 256 ? 1 : (max_tail <= 1024 ? 4 : 8);
+                    use_cascade = true;
+                }
+            }
+        }
+    }
     if (staging_)
         for (int l = 0; l < std::min(2, g.n_layers); ++l) issue(l);
     constexpr int kSlice = 4;   // layers a paced slice launches
@@ -276,18 +332,39 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         p.q_out = qp_;
         p.kv.c[0] = caches[(size_t) l];
         attn_prep(p, rows, st);
-        AttnPrompt a;
-        a.q = qp_, a.pos0 = pos0, a.span = span, a.k_norm = w.k_norm, a.rope = w.rope, a.sh = s, a.kv_type = m.kv_type();
-        a.kv = caches[(size_t) l];
-        if (s.one) {   // its keys rotated once into fp16, read in place with the values
-            const bool f8 = m.kv_type() == KvType::F8;
-            derive_keys(a.kv, w.k_norm, w.rope, s, m.kv_type(), pos0 + rows, k16_, f8 ? v16_ : nullptr, st);
-            a.kv = {k16_, f8 ? v16_ : a.kv.k, a.kv.cap, 0, f8 ? 0 : a.kv.cs};
-            a.sh.one = false;
-            a.kv_type = KvType::F16;
+        if (use_cascade && s.one && s.hd == 512 && (size_t) l < cascade->k_i8.size() && cascade->k_i8[(size_t) l] &&
+            cascade->v_t_fp8[(size_t) l]) {
+            CascadeAttn ca;
+            ca.base.q = qp_, ca.base.pos = pos, ca.base.k_norm = w.k_norm, ca.base.rope = w.rope, ca.base.sh = s;
+            ca.base.kv_type = m.kv_type();
+            ca.base.kv.c[0] = caches[(size_t) l];
+            ca.base.max_keys = pos0 + rows;
+            ca.base.scratch = reinterpret_cast<float*>(k16_);
+            ca.base.out = q_;
+            ca.plan_d = cascade_plan_d_;
+            ca.total_tiles = cascade_tiles;
+            ca.prefix_splits = cascade_prefix_splits;
+            ca.tail_splits = cascade_tail_splits;
+            ca.n_segs = 1;
+            ca.max_seg_rows = rows;
+            ca.has_independent = false;
+            ca.k_i8[0] = cascade->k_i8[(size_t) l];
+            ca.v_t_fp8[0] = cascade->v_t_fp8[(size_t) l];
+            attn_decode_cascade(ca, rows, st);
+        } else {
+            AttnPrompt a;
+            a.q = qp_, a.pos0 = pos0, a.span = span, a.k_norm = w.k_norm, a.rope = w.rope, a.sh = s, a.kv_type = m.kv_type();
+            a.kv = caches[(size_t) l];
+            if (s.one) {   // its keys rotated once into fp16, read in place with the values
+                const bool f8 = m.kv_type() == KvType::F8;
+                derive_keys(a.kv, w.k_norm, w.rope, s, m.kv_type(), pos0 + rows, k16_, f8 ? v16_ : nullptr, st);
+                a.kv = {k16_, f8 ? v16_ : a.kv.k, a.kv.cap, 0, f8 ? 0 : a.kv.cs};
+                a.sh.one = false;
+                a.kv_type = KvType::F16;
+            }
+            a.out = q_;   // the projections are spent
+            attn_prompt(a, rows, st);
         }
-        a.out = q_;   // the projections are spent
-        attn_prompt(a, rows, st);
         fp8::quantize(q_, rows, qd, qd, act_, st);
         fp8::gemm(w.o.w, E, qd, w.o.scale, act_, rows, tmp_, E, fp8::Epilogue::Store, st);
         add_norm(x_, tmp_, w.post_attn, eps, rows, E, st);

@@ -17,7 +17,7 @@
 namespace basalt::models::gemma4 {
 
 constexpr int kRows = 16;          ///< rows of a decode window (one conversation's or a batch's): the products' columns
-constexpr int kBatchRows = 64;     ///< the widest batch window (a pack with experts keeps kRows without the KV pool or with experts off the card)
+constexpr int kBatchRows = 448;    ///< the widest batch window (64 concurrent slots x 7 verify rows; a pack with experts keeps kRows without the KV pool or with experts off the card)
 /// Rows of the batch windows of `sessions` sessions (model::batch_window_rows): up to kBatchRows when `wide`, else kRows.
 constexpr int window_rows(int sessions, bool wide) { return model::batch_window_rows(sessions, kRows, wide ? kBatchRows : kRows); }
 constexpr int kMaxHeads = 32;      ///< query heads a layer may have
@@ -67,9 +67,13 @@ inline int64_t kv_elem(int64_t cs, int64_t cell, int n_kv, int h, int hd, int eb
     return cs ? cell * (cs / eb) + (int64_t) h * hd : (cell * n_kv + h) * hd;
 }
 /// The caches of the rows of one call: segment i's rows (at.row0[i]..) take c[i]'s; at.n = 0: every row takes c[0].
+/// When at_d/c_d are set (slot-agnostic CUDA-graph batch path), kernels read segment boundaries and SegKv pointers
+/// from stable device tables instead of baked kernel arguments.
 struct KvSegs {
     basalt::kernels::WindowSegs at;
+    const basalt::kernels::WindowSegs* at_d = nullptr;
     SegKv c[basalt::kernels::kWindowSegsMax];
+    const SegKv* c_d = nullptr;
 };
 
 /// The attention's preparation: per row and head, the projections normed (q and k by their weights, v unweighted), q and
@@ -111,6 +115,72 @@ struct Attn {
 };
 size_t attn_scratch_floats(int rows, int n_head, int hd);
 void attn_decode(const Attn& a, int rows, void* stream);
+/// Segment-batched single-pass FlashAttention decode for Gemma-4 SWA layers (HD=256, !k_eq_v, KvType::F8, window>0).
+/// Packs up to (16 / G) consecutive rows of each segment into one CTA per (segment, kv_head) with zero split-K/merge.
+void attn_decode_swa(const Attn& a, int rows, int n_segs, int max_seg_rows, void* stream);
+
+struct CascadePlan;
+/// Shared-Prefix Cascade SWA decode: Phase 1 reads shared prefix SWA keys [k_lo..prefix_keys) ONCE per family from
+/// ref_seg (64x less HBM traffic), Phase 2 resumes online softmax per segment over only its unique tail keys.
+void attn_decode_swa_cascade(const Attn& a, int rows, int n_segs, int max_seg_rows, const CascadePlan* plan_d,
+                             int total_swa_tiles, void* stream);
+
+// ---- Multi-Family Shared-Prefix Cascade Tensor-Core Decode Attention (sm_120 INT8-QK + FP8-PV m16n8k32) --------------
+constexpr int kMaxCascadeGroups = 8;
+constexpr int kMaxCascadeTiles = 128;
+constexpr int kCascadeBM = 128;
+constexpr int kCascadePrefixSplitsMax = 32;
+constexpr int kCascadeTailSplitsMax = 32;
+// Per (chunk32, kv_head): 32*512 INT8 codes (16,384 B) + 32*4 FP32 per-128-dim scales (512 B) = 16,896 B.
+constexpr size_t kCascadeKChunkBytes = 32 * 512 + 32 * 4 * sizeof(float);
+inline size_t cascade_k_bytes(int64_t n_keys, int n_kv) {
+    return (size_t) (n_keys >> 5) * (size_t) n_kv * kCascadeKChunkBytes;
+}
+
+struct CascadeGroup {
+    int32_t row_start = 0;       ///< offset into CascadePlan::row_ids
+    int32_t n_rows = 0;          ///< total decode rows in this prefix family
+    int32_t prefix_keys = 0;     ///< shared prefix length (multiple of 32, <= min_pos in group)
+    int32_t ref_seg = 0;         ///< segment index whose SegKv holds shared V
+};
+
+struct CascadeTile {
+    uint16_t group_id = 0;
+    uint16_t tile_in_group = 0;
+};
+
+struct CascadePlan {
+    int32_t n_groups = 0;
+    int32_t total_tiles = 0;
+    int32_t has_independent = 0;
+    CascadeGroup groups[kMaxCascadeGroups] = {};
+    int16_t row_ids[kBatchRows] = {};
+    int32_t seg_prefix_keys[basalt::kernels::kWindowSegsMax] = {};   ///< 0 = independent segment
+    CascadeTile tiles[kMaxCascadeTiles] = {};
+};
+
+/// Pre-derived chunk-major Cascade prefix tables for a pinned VRAM root prefix of one full-attention layer (k_eq_v=true).
+/// `n_keys` must be a multiple of 32 (trailing <32 keys are handled by the tail pass).
+/// - `k_i8`: [n_keys/32][n_kv] chunks of (32*512 INT8 codes + 32*8 FP32 scales) = cascade_k_bytes(n_keys, n_kv)
+/// - `v_t_fp8`: [n_keys/32][n_kv][512][32] FP8 E4M3 transposed + key-permuted values V
+void derive_prefix_kv_cascade(const SegKv& kv, const float* k_norm, RopeTab rope, const LayerShape& sh, KvType kv_type,
+                              int64_t n_keys, uint8_t* k_i8, uint8_t* v_t_fp8, void* stream);
+
+/// Multi-Family Cascade TC decode attention arguments (HD=512, k_eq_v=true, KvType::F8).
+struct CascadeAttn {
+    Attn base;                                          ///< standard Attn fields (q, pos, k_norm, rope, sh, kv, max_keys, scratch, out, act)
+    const CascadePlan* plan_d = nullptr;                ///< device-side CascadePlan
+    int total_tiles = 0;                                ///< host grid size (matches plan_d->total_tiles)
+    int prefix_splits = 0;                              ///< split-K partitions over prefix (1..kCascadePrefixSplitsMax)
+    int tail_splits = 0;                                ///< max tail split-K partitions (1..kCascadeTailSplitsMax)
+    int n_segs = 0;                                     ///< number of segments (enables segment-batched tail kernel when > 0)
+    int max_seg_rows = 0;                               ///< max rows in any single segment (<= kBatchRows)
+    bool has_independent = false;                       ///< true if any segment has seg_prefix_keys == 0
+    const uint8_t* k_i8[kMaxCascadeGroups] = {};        ///< per-group pre-derived chunk-major INT8 K (codes + FP32 scales)
+    const uint8_t* v_t_fp8[kMaxCascadeGroups] = {};     ///< per-group pre-derived chunk-major transposed FP8 V
+};
+
+void attn_decode_cascade(const CascadeAttn& ca, int rows, void* stream);
 
 /// A layer whose keys are its values (sh.one): its keys 0..n-1 as fp16 rotated keys, K = rope(V * k_norm), into k16
 /// ([cell][n_kv][hd], cell = key % kv.cap), and with an E4M3 cache its values as fp16 into v16 (null with an fp16
@@ -142,6 +212,11 @@ void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 
 /// out[r] = table[tokens[r]] * scale: BF16 rows of `width` (the table may be mapped host memory).
 void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float scale, float* out, void* stream);
+/// Strided variant: out[r * ld_out + i] = table[tokens[r]][i] * scale (for batched drafter [emb | state] rows).
+void embed_rows_strided(const uint16_t* table, const int32_t* tokens, int rows, int width, int64_t ld_out, float scale,
+                        float* out, void* stream);
+/// Gathers `rows` rows of `width` floats from device pointer table `src_ptrs[r]` into `out[r * ld_out ..]`.
+void gather_rows_strided(const float* const* src_ptrs, int rows, int width, int64_t ld_out, float* out, void* stream);
 /// x[r] += rms(y[r]) * w (the post-sublayer norm and the residual).
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
 /// out[r][i] = gelu_tanh(g[r][i]) * u[r][i] for i < n, 0 for n <= i < ld (the padding the next product reads).
@@ -192,5 +267,7 @@ void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* ta
                MoeBell* bell, const uint32_t* seq, void* stream);
 /// x = cap * tanh(x / cap), n values.
 void softcap(float* x, int64_t n, float cap, void* stream);
+/// Fast TF32 Tensor-Core MoE router GEMM: y[T][N] = x[T][K] @ w[N][K]^T (FP32 in/out, 1 warp/block, cp.async DB).
+void router_gemm_tf32(const float* x, const float* w, float* y, int rows, int n_expert, int width, void* stream);
 
 }  // namespace basalt::models::gemma4

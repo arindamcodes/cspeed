@@ -69,6 +69,7 @@ void quantize(const float* x, const int32_t* ids, const int32_t* bounds, const i
         else { basalt::log::error("basalt", "prefill fp4: %lld columns (two terms)", (long long) cols); std::exit(1); }
     } else if (cols == 2560) quantize_kernel<5, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 2048) quantize_kernel<4, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
+    else if (cols == 704) quantize_kernel<2, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 512) quantize_kernel<1, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 640) quantize_kernel<2, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 5120) quantize_kernel<10, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
@@ -111,7 +112,8 @@ void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, v
         else if (cols == 2816) quantize_kernel<6, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
         else if (cols == 1536) quantize_kernel<3, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
         else { basalt::log::error("basalt", "prefill fp4: %lld token columns (two terms)", (long long) cols); std::exit(1); }
-    } else if (cols == 2560) quantize_kernel<5, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
+    } else if (cols == 2816) quantize_kernel<6, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
+    else if (cols == 2560) quantize_kernel<5, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
     else if (cols == 2048) quantize_kernel<4, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
     else if (cols == 512) quantize_kernel<1, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
     else if (cols == 640) quantize_kernel<2, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
@@ -140,16 +142,17 @@ template <bool GATHER, bool SWIGLU, bool FLAT = false, bool TWO = false> void la
     gemm_kernel<GATHER, SWIGLU, FLAT, TWO><<<grid, kThreads, smem_bytes<TWO ? 2 : 1>(), s>>>(a);
     ck(cudaGetLastError(), "gemm");
 }
-template <bool GATHER, bool SWIGLU> void launch256(const GemmArgs& a, dim3 grid, cudaStream_t s) {
+template <bool GATHER, bool SWIGLU, bool TWO = true> void launch256(const GemmArgs& a, dim3 grid, cudaStream_t s) {
     static std::atomic<bool> configured[64];
     int dev = 0;
     ck(cudaGetDevice(&dev), "device");
     if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
+    constexpr int smem = smem_bytes256<TWO ? 2 : 1>();
     if (!configured[dev].load(std::memory_order_acquire)) {
-        ck(cudaFuncSetAttribute(gemm_kernel_256<GATHER, SWIGLU>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem256), "smem");
+        ck(cudaFuncSetAttribute(gemm_kernel_256<GATHER, SWIGLU, TWO>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem), "smem");
         configured[dev].store(true, std::memory_order_release);
     }
-    gemm_kernel_256<GATHER, SWIGLU><<<grid, kThreads, kSmem256, s>>>(a);
+    gemm_kernel_256<GATHER, SWIGLU, TWO><<<grid, kThreads, smem, s>>>(a);
     ck(cudaGetLastError(), "gemm256");
 }
 
@@ -160,7 +163,8 @@ void run(const Product& p, void* stream) {
             basalt::log::error("basalt", "prefill fp4: a layer's experts need blk_off and token rows with the gate");
             std::exit(1);
         }
-        const bool wide = p.two && p.w_rows % kRows256 == 0;
+        const bool wide = (p.w_rows % kRows256 == 0 || (p.swiglu && (p.w_rows / 2) % 64 == 0)) &&
+                          (p.two || ((p.w_cols / 64 * 36) % 8 != 0));
         if (p.w_cols % 64 || (!wide && (p.w_cols / 64 * 36) % 8)) {
             basalt::log::error("basalt", "prefill fp4: %lld weight columns (whole 64-value blocks; the 128-row tiles take 8-byte rows)",
                                (long long) p.w_cols);
@@ -176,13 +180,17 @@ void run(const Product& p, void* stream) {
         const dim3 grid((unsigned) (p.w_rows / kRowsPerBlock), (unsigned) p.blocks, 1);
         if (p.two) {
             if (wide) {
-                const dim3 grid256((unsigned) (p.w_rows / kRows256), (unsigned) p.blocks, 1);
-                if (p.swiglu) launch256<true, true>(a, grid256, (cudaStream_t) stream);
-                else launch256<false, false>(a, grid256, (cudaStream_t) stream);
+                const dim3 grid256((unsigned) ((p.w_rows + kRows256 - 1) / kRows256), (unsigned) p.blocks, 1);
+                if (p.swiglu) launch256<true, true, true>(a, grid256, (cudaStream_t) stream);
+                else launch256<false, false, true>(a, grid256, (cudaStream_t) stream);
             } else {
                 if (p.swiglu) launch<true, true, true, true>(a, grid, (cudaStream_t) stream);
                 else launch<false, false, true, true>(a, grid, (cudaStream_t) stream);
             }
+        } else if (wide) {
+            const dim3 grid256((unsigned) ((p.w_rows + kRows256 - 1) / kRows256), (unsigned) p.blocks, 1);
+            if (p.swiglu) launch256<true, true, false>(a, grid256, (cudaStream_t) stream);
+            else launch256<false, false, false>(a, grid256, (cudaStream_t) stream);
         } else if (p.swiglu) launch<true, true, true>(a, grid, (cudaStream_t) stream);
         else launch<false, false, true>(a, grid, (cudaStream_t) stream);
         return;

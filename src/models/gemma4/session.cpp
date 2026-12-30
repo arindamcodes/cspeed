@@ -6,8 +6,18 @@
 namespace basalt::models::gemma4 {
 
 Shared::~Shared() {
+    if (batch.graph_hits + batch.graph_misses > 0) {
+        const uint64_t tot = batch.graph_hits + batch.graph_misses;
+        basalt::log::info("basalt gemma4", "batch cuda graphs: %llu/%llu hits (%.1f%% replay, %llu captures)",
+                          (unsigned long long) batch.graph_hits, (unsigned long long) tot,
+                          100.0 * (double) batch.graph_hits / (double) tot,
+                          (unsigned long long) batch.graph_captures);
+    }
+    if (bd.done_ev) cudaEventDestroy(bd.done_ev);
+    if (bd.stream) cudaStreamDestroy(bd.stream);
     if (owner) owner->set_prompt(nullptr);
     for (void* p : bufs) cudaFree(p);
+    for (void* p : pinned) cudaFreeHost(p);
 }
 
 namespace {
@@ -27,12 +37,22 @@ void lay_shared(Shared& s, const Geometry& g, int64_t F, bool mlp_nvfp4, int64_t
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xr = f(R * E), s.xn = f(R * E);
     s.q = f(R * qmax), s.k = f(R * kmax), s.v = f(R * kmax), s.qp = f(R * qmax);
     s.g_alloc(f, R, F);
-    s.act = a(wg::act_bytes(std::max({E, qmax, F})));
-    s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)));   // (attn_rows' groups)
+    const int64_t act_rows = std::max<int64_t>(R, wg::kRows);
+    s.act = a((size_t) act_rows * std::max({E, qmax, F}) * sizeof(uint16_t));
+    s.attn_scr = f((int64_t) attn_scratch_floats((int) R, g.n_head, std::max(g.hd_swa, g.hd_full)));
     s.blog = blog ? f(R * g.n_vocab) : nullptr;   // a batch window's logits (the side scratch reads prompts: no head)
     s.io = (int32_t*) a(2 * R * 4);
+    if (blog) {
+        s.at_d = (bk::WindowSegs*) a(sizeof(bk::WindowSegs));
+        s.seg_kv_d = (SegKv*) a((size_t) g.n_layers * bk::kWindowSegsMax * sizeof(SegKv));
+        s.cascade_d = (CascadePlan*) a(sizeof(CascadePlan));
+        s.pick_all_d = (int32_t*) a((size_t) R * 4);
+    }
     mlp_workspace(g, F, mlp_nvfp4, s.ws.partial_floats, s.ws.tickets_n);
     if (s.ws.tickets_n) {
+        const size_t groups = (size_t) ((R + wg::kRows - 1) / wg::kRows);
+        s.ws.partial_floats *= groups;
+        s.ws.tickets_n *= groups;
         s.ws.partial = f((int64_t) s.ws.partial_floats);
         s.ws.tickets = (int32_t*) a(s.ws.tickets_n * 4);
     }
@@ -48,15 +68,64 @@ void lay_shared(Shared& s, const Geometry& g, int64_t F, bool mlp_nvfp4, int64_t
         s.ex_tok = (int32_t*) a((size_t) P * 4);
         s.ex_scr = a(bk::native_expert_scratch_bytes(P, g.n_ff_exp));
         s.ex_rows = f(P * E);
+        if (blog) {
+            namespace fp4 = basalt::prefill::fp4;
+            const int64_t NE = g.n_expert, Fe = g.n_ff_exp;
+            s.bounds = (int32_t*) a((size_t) (NE + 1) * 4);
+            s.tile_off = (int32_t*) a((size_t) (NE + 1) * 4);
+            s.blk_off = (int32_t*) a((size_t) (NE + 1) * 4);
+            s.fp4_tok = (int32_t*) a((size_t) P * 4);
+            s.fp4_dst = (int32_t*) a((size_t) P * 4);
+            s.fp4_exp = (int32_t*) a((size_t) P * 4);
+            s.sort_scr = a(bk::moe_sort_scratch((int) P, (int) NE));
+            s.a4x = a(fp4::token_bytes(R, 2 * E));
+            s.gsx = f(R);
+            s.a4h = a(fp4::a4_bytes(P, 2 * ((Fe + 127) / 128 * 128), (int) NE));
+            s.gsh = f((int64_t) fp4::scale_count(P, (int) NE));
+            s.moe_h = f(P * Fe);
+        }
     }
+}
+
+struct DraftWidths {
+    int64_t n_embd = 0, n_ff_pad = 0, qmax = 0;
+    int n_head = 0, n_layers = 0;
+};
+template <class A>
+void lay_batched_drafter(Shared::BatchedDrafter& bd, const Geometry& g, const DraftWidths& d, int max_s, A&& a) {
+    namespace fp8 = basalt::prefill::fp8;
+    bd.max_s = max_s;
+    const int64_t S = max_s, E = g.n_embd, DE = d.n_embd, DF = d.n_ff_pad, qmax = d.qmax;
+    auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
+    bd.in = f(S * 2 * E);
+    bd.hs = f(S * DE);
+    bd.q = f(S * qmax);
+    bd.qp = f(S * qmax);
+    bd.att = f(S * qmax);
+    bd.tmp = f(S * DE);
+    bd.xn = f(S * DE);
+    bd.gt = f(S * DF);
+    bd.up = f(S * DF);
+    bd.h = f(S * DF);
+    bd.mlp = f(S * DE);
+    bd.logits = f(S * g.n_vocab);
+    bd.lp = f((int64_t) kRows * S * bk::kLogprobStride);
+    bd.lp_scr = f((int64_t) bk::row_logprobs_scratch_floats((int) S, g.n_vocab));
+    bd.attn_scr = f((int64_t) attn_scratch_floats((int) S, d.n_head, std::max(g.hd_swa, g.hd_full)));
+    const int64_t max_k = std::max({2 * E, qmax, DF});
+    const size_t wg_act = (size_t) std::max<int64_t>(S, wg::kRows) * (size_t) max_k * sizeof(uint16_t);
+    bd.act = a(std::max(wg_act, fp8::act_bytes(S, max_k)));
+    bd.pos_d = (int32_t*) a((size_t) S * 4);
+    bd.seen_d = (int32_t*) a((size_t) S * 4);
+    bd.tok_d = (int32_t*) a((size_t) (kRows + 1) * (size_t) S * 4);
+    bd.tap_ptrs_d = (const float**) a((size_t) S * sizeof(const float*));
+    bd.at_d = (bk::WindowSegs*) a(sizeof(bk::WindowSegs));
+    bd.seg_kv_d = (SegKv*) a((size_t) std::max(d.n_layers, 1) * bk::kWindowSegsMax * sizeof(SegKv));
+    bd.cascade_d = (CascadePlan*) a(sizeof(CascadePlan));
 }
 
 // A session's own buffers beside the pool, one allocation each through `a`: the drafter's chain (`d`: its widths, none
 // without a drafter), the picks and the logprobs' rows. What Session::init allocates and what attach_bytes counts.
-struct DraftWidths {
-    int64_t n_embd = 0, n_ff_pad = 0, qmax = 0;
-    int n_head = 0;
-};
 template <class A>
 void lay_own(Drafts& ds, int32_t*& pick, float*& lp, const Geometry& g, const DraftWidths* d, A&& a) {
     if (d) {
@@ -96,11 +165,16 @@ uint64_t attach_bytes(const Pack& pack, int64_t n_ff_pad, bool mlp_nvfp4, int64_
         d.n_embd = dg.n_embd;
         d.n_ff_pad = t && t->shape.size() == 2 ? (int64_t) t->shape[0] : 0;
         d.n_head = dg.n_head;
+        d.n_layers = dg.n_layers;
         int last_swa = -1, last_full = -1;
         for (int l = 0; l < g.n_layers; ++l) (g.swa[(size_t) l] ? last_swa : last_full) = l;
         for (int l = 0; l < dg.n_layers; ++l) {
             const int src = dg.swa[(size_t) l] ? last_swa : last_full;
             if (src >= 0) d.qmax = std::max<int64_t>(d.qmax, (int64_t) dg.n_head * g.shape(src).hd);
+        }
+        if (sessions > 1) {
+            Shared::BatchedDrafter bd;
+            lay_batched_drafter(bd, g, d, std::min(sessions, bk::kWindowSegsMax), count);
         }
     }
     Drafts ds;
@@ -123,6 +197,45 @@ bool Shared::init(const Gemma4Model& m, int rows, bool main, std::string& err) {
         return p;
     };
     lay_shared(*this, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), R, main && m.sessions() > 1, a);
+    if (ok && main && m.sessions() > 1) {
+        auto hp = [&](size_t bytes) -> void* {
+            void* p = nullptr;
+            if (!ok || cudaMallocHost(&p, std::max<size_t>(bytes, 64)) != cudaSuccess) {
+                ok = false;
+                return nullptr;
+            }
+            pinned.push_back(p);
+            return p;
+        };
+        at_h = (bk::WindowSegs*) hp(sizeof(bk::WindowSegs));
+        seg_kv_h = (SegKv*) hp((size_t) m.geo().n_layers * bk::kWindowSegsMax * sizeof(SegKv));
+        cascade_h = (CascadePlan*) hp(sizeof(CascadePlan));
+        pick_all_h = (int32_t*) hp((size_t) R * 4);
+        cascade_k_i8.assign((size_t) m.geo().n_layers * kMaxCascadeGroups, nullptr);
+        cascade_v_t_fp8.assign((size_t) m.geo().n_layers * kMaxCascadeGroups, nullptr);
+        if (const DrafterWeights* dw = m.drafter()) {
+            DraftWidths dwid;
+            dwid.n_embd = dw->n_embd;
+            dwid.n_ff_pad = dw->n_ff_pad;
+            dwid.n_head = dw->layers[0].sh.n_head;
+            dwid.n_layers = (int) dw->layers.size();
+            for (const DrafterLayer& l : dw->layers) dwid.qmax = std::max<int64_t>(dwid.qmax, (int64_t) l.sh.n_head * l.sh.hd);
+            const int max_s = std::min(m.sessions(), bk::kWindowSegsMax);
+            lay_batched_drafter(bd, m.geo(), dwid, max_s, a);
+            bd.pos_h = (int32_t*) hp((size_t) max_s * 4);
+            bd.seen_h = (int32_t*) hp((size_t) max_s * 4);
+            bd.anchor_h = (int32_t*) hp((size_t) max_s * 4);
+            bd.tok_h = (int32_t*) hp((size_t) kRows * (size_t) max_s * 4);
+            bd.lp_h = (float*) hp((size_t) kRows * (size_t) max_s * bk::kLogprobStride * 4);
+            bd.tap_ptrs_h = (const float**) hp((size_t) max_s * sizeof(const float*));
+            bd.at_h = (bk::WindowSegs*) hp(sizeof(bk::WindowSegs));
+            bd.seg_kv_h = (SegKv*) hp((size_t) std::max(dwid.n_layers, 1) * bk::kWindowSegsMax * sizeof(SegKv));
+            bd.cascade_h = (CascadePlan*) hp(sizeof(CascadePlan));
+            if (ok && (cudaStreamCreateWithFlags(&bd.stream, cudaStreamNonBlocking) != cudaSuccess ||
+                       cudaEventCreateWithFlags(&bd.done_ev, cudaEventDisableTiming) != cudaSuccess))
+                ok = false;
+        }
+    }
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (!ok) {
         cudaGetLastError();
@@ -147,11 +260,13 @@ Session::~Session() {
     for (void* p : pinned_) cudaFreeHost(p);
     for (cudaEvent_t e : stage_ev_)
         if (e) cudaEventDestroy(e);
+    if (ready_ev_) cudaEventDestroy(ready_ev_);
     if (stream_) cudaStreamDestroy(stream_);
 }
 
 bool Session::init(std::string& err) {
-    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
+    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ready_ev_, cudaEventDisableTiming) != cudaSuccess) {
         err = "cannot create a stream";
         return false;
     }

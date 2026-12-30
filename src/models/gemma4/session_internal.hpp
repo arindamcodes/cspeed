@@ -16,6 +16,7 @@
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -24,6 +25,8 @@
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/prefill/fp8_gemm.hpp"
+#include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
@@ -73,14 +76,76 @@ struct Shared {
     int32_t *ex_start = nullptr, *ex_ng = nullptr, *ex_dst = nullptr, *ex_tok = nullptr;
     void* ex_scr = nullptr;
     float* ex_rows = nullptr;                                                           // [R * k][E]
+    // Blackwell NVFP4 Tensor-Core MoE decode buffers (used when rows >= 64 and all experts are on GPU)
+    int32_t *bounds = nullptr, *tile_off = nullptr, *blk_off = nullptr;
+    int32_t *fp4_tok = nullptr, *fp4_dst = nullptr, *fp4_exp = nullptr;
+    void* sort_scr = nullptr;
+    void *a4x = nullptr, *a4h = nullptr;
+    float *gsx = nullptr, *gsh = nullptr, *moe_h = nullptr;
     float* attn_scr = nullptr;
     float* blog = nullptr;                                                              // a batch's logits [R][V]
     int32_t* io = nullptr;                                                              // tokens [R], positions [R]
+    bk::WindowSegs* at_d = nullptr;                                                     // slot-agnostic batch segment table
+    bk::WindowSegs* at_h = nullptr;                                                     // pinned host staging
+    SegKv* seg_kv_d = nullptr;                                                          // [n_layers][kWindowSegsMax]
+    SegKv* seg_kv_h = nullptr;                                                          // pinned host staging
+    std::vector<const void*> last_seg_ss;                                               // cached session pointers for seg_kv_d
+    // Multi-Family Shared-Prefix Cascade TC attention state (main decode batch)
+    CascadePlan* cascade_d = nullptr;
+    CascadePlan* cascade_h = nullptr;
+    int cascade_total_tiles = 0;
+    int cascade_swa_tiles = 0;
+    int cascade_prefix_splits = 0;
+    int cascade_tail_splits = 1;
+    bool cascade_has_independent = false;
+    std::vector<const uint8_t*> cascade_k_i8;                                           // [n_layers * kMaxCascadeGroups]
+    std::vector<const uint8_t*> cascade_v_t_fp8;                                        // [n_layers * kMaxCascadeGroups]
+    int32_t* pick_all_d = nullptr;                                                      // [R] fused batched picks
+    int32_t* pick_all_h = nullptr;                                                      // pinned [R]
+    uint64_t logits_gen = 0;
+    bool batch_rows_checked = false;
+    bool batch_rows_sampled = false;
+    std::vector<bk::SamplerParams> batch_row_params;
+    // Wide Batched Assistant Drafter (runs all active sessions' draft steps in one CUDA graph with Cascade TC attention)
+    struct BatchedDrafter {
+        int max_s = 0;
+        float *in = nullptr, *hs = nullptr, *q = nullptr, *qp = nullptr, *att = nullptr, *tmp = nullptr, *xn = nullptr;
+        float *gt = nullptr, *up = nullptr, *h = nullptr, *mlp = nullptr, *logits = nullptr;
+        float *lp = nullptr, *lp_scr = nullptr, *attn_scr = nullptr;
+        void* act = nullptr;
+        int32_t *pos_d = nullptr, *seen_d = nullptr, *tok_d = nullptr;                  // tok_d: [(kRows + 1) * max_s]
+        const float** tap_ptrs_d = nullptr;                                             // [max_s]
+        bk::WindowSegs* at_d = nullptr;
+        SegKv* seg_kv_d = nullptr;                                                      // [n_draft_layers][kWindowSegsMax]
+        CascadePlan* cascade_d = nullptr;
+        int32_t *pos_h = nullptr, *seen_h = nullptr, *anchor_h = nullptr, *tok_h = nullptr;
+        float* lp_h = nullptr;
+        const float** tap_ptrs_h = nullptr;
+        bk::WindowSegs* at_h = nullptr;
+        SegKv* seg_kv_h = nullptr;
+        CascadePlan* cascade_h = nullptr;
+        cudaStream_t stream = nullptr;
+        cudaEvent_t done_ev = nullptr;
+        bool synced = true;
+        int last_count = 0;
+        int last_at_n = 0;
+        std::vector<const void*> last_ss;
+        model::GraphLru<core::CapturedGraph> graphs{32};
+        std::set<model::GraphLru<core::CapturedGraph>::Key> direct;
+        int cascade_total_tiles = 0;
+        int cascade_swa_tiles = 0;
+        int cascade_prefix_splits = 0;
+        int cascade_tail_splits = 1;
+        bool cascade_has_independent = false;
+        const uint8_t* cascade_k_i8[kMaxCascadeGroups] = {};
+        const uint8_t* cascade_v_t_fp8[kMaxCascadeGroups] = {};
+    } bd;
     model::BatchShared batch;
     PromptPath prompt;
     std::unique_ptr<Shared> side;
     const Gemma4Model* owner = nullptr;   // registered the prompt path as the image encoder's lender
     std::vector<void*> bufs;
+    std::vector<void*> pinned;
     // session.cpp
     ~Shared();
     bool init(const Gemma4Model& m, int rows, bool main, std::string& err);
@@ -103,6 +168,8 @@ struct Drafts {
     std::map<int, core::CapturedGraph> graphs;
     std::set<int> direct;
     int pending = 0;
+    int batch_slot = -1;
+    int batch_stride = 0;
 };
 
 class Session final : public model::BatchSession {
@@ -125,10 +192,11 @@ protected:
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
     bool batch_forward(const model::BatchView& v, std::string&) override;
+    bool batch_key_per_seg() const override { return false; }
+    bool batch_key_leader_only() const override { return true; }
+    cudaEvent_t batch_ready_event() const override { return ready_ev_; }
     void batch_take(const model::BatchView& v, int i) override;
-    const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
-        return draw(v.reqs[i], 0, v.head[i], err, v.stream);
-    }
+    const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
 public:
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
@@ -152,6 +220,10 @@ public:
     bool copy_drafts() const override { return max_window() > 1; }   // prompt lookup: any window's rows verify alike
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override;
+    model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
+                              int count) override;
+    uint64_t shared_prefix_id() const { return shared_prefix_id_; }
+    int64_t shared_prefix_len() const { return shared_prefix_len_; }
 
     // ---- conversations: the full layers' cells by position (save_cells / restore_cells), the window rings by checkpoint
     // (running_state). A checkpoint at `pos` holds a ring's cells of the window's positions before `pos`, the only ones a
@@ -167,6 +239,13 @@ public:
     size_t cells_bytes(int64_t positions) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    bool copies_cells() const override { return !pooled_.empty(); }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
+    bool vram_prefix_enabled() const override;
+    int64_t vram_prefix_match(const int32_t* tokens, int64_t n_tokens) override;
+    model::Result vram_prefix_restore(const int32_t* tokens, int64_t prefix_tokens) override;
+    void vram_prefix_pin(const int32_t* tokens, int64_t n_tokens) override;
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
@@ -187,7 +266,7 @@ private:
     // session_forward.cpp
     void* alloc(size_t bytes, bool& ok);
     static int64_t full_keys_of(int64_t last);
-    int64_t stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions);
+    int64_t stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions, const bk::WindowSegs* wsegs = nullptr);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err);
     bool launch_window(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err);
     bool check(std::string& err);
@@ -197,12 +276,19 @@ private:
     void body(int rows, int head, int64_t full_keys, float* logits, float* tap);
     void dproduct(const Mat& m, const float* x, int64_t ld_x, float* y, bool row_scales = false);
     void draft_chain(int n);
-    core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }
+    void draft_batch_chain(int count, int steps, int64_t full_keys);
+    float* active_logits() const { return batch_logits_ ? batch_logits_ : logits_; }
+    core::HeadRows head_rows() const { return {active_logits(), stream_, d_hist_, history_len_}; }
+    bool draw_setup(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st);
+    static bool greedy_window(const model::BatchView& v);
+    static bool batch_fused_greedy(const model::BatchView& v);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st);
+    bool ensure_writable_from(int64_t pos, std::string& err);
 
     Gemma4Model& m_;
     const Geometry& g_;
     cudaStream_t stream_ = nullptr;
+    cudaEvent_t ready_ev_ = nullptr;
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]
@@ -212,11 +298,16 @@ private:
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: full layers' bound, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
     const model::BatchView* view_ = nullptr;
+    bool solo_cascade_ = false;
     float* logits_ = nullptr;
+    float* batch_logits_ = nullptr;
+    uint64_t logits_gen_ = 0;
     float* lp_ = nullptr;
     float* tap_ = nullptr;                   // the last window's rows' final normed states (with a drafter)
     int64_t win_pos_ = 0;                    // the last window's first position and rows
     int win_rows_ = 0;
+    uint64_t shared_prefix_id_ = 0;          // VMM shared prefix family ID (0 = independent)
+    int64_t shared_prefix_len_ = 0;          // shared prefix token count for Cascade TC attention
     Drafts ds_;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     cudaEvent_t stage_ev_[kStage] = {};

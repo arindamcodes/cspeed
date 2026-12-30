@@ -1,6 +1,7 @@
 // src/models/gemma4/session_state.cpp - a Gemma 4 session's state out of the forward: the rings' checkpoints, the full
 // layers' cells, the KV pool's growth and trim, and the expert counts.
 #include "models/gemma4/session_internal.hpp"
+#include "basalt/core/vmm.hpp"
 
 namespace basalt::models::gemma4 {
 
@@ -107,6 +108,8 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "gemma4: positions past the context"};
+    std::string uerr;
+    if (!ensure_writable_from(0, uerr)) return {model::Status::Error, "gemma4: " + uerr};
     if (model::Result b = kv_back(positions); !b.ok()) return b;
     cudaStreamSynchronize(stream_);
     size_t i = 0;
@@ -131,6 +134,268 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     return {};
 }
 
+bool Session::ensure_writable_from(int64_t pos, std::string& err) {
+    if (pooled_.empty()) return true;
+    const uint64_t cb = pooled_.full_cell_bytes();
+    if (cb == 0 || (uint64_t) std::max<int64_t>(0, pos) * cb >= pooled_.full_shared_bytes()) return true;
+    cudaStreamSynchronize(stream_);
+    if (!pooled_.unshare_full_from(pos, m_.kv_pool(), err)) return false;
+    if (pos <= 0) {
+        shared_prefix_id_ = 0;
+        shared_prefix_len_ = 0;
+    } else if (pos < shared_prefix_len_) {
+        shared_prefix_len_ = pos;
+    }
+    return true;
+}
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    if (pooled_.empty() || positions < 1 || positions > m_.context()) return false;
+    const auto* src = dynamic_cast<const Session*>(&from);
+    return src != nullptr && &src->m_ == &m_ && !src->stale_ && !src->pooled_.empty() && src->pooled_.backed() >= positions;
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    auto* src = dynamic_cast<Session*>(&from);
+    if (!src || &src->m_ != &m_ || src->stale_) return {model::Status::Error, "gemma4: cannot copy cells from incompatible or stale session"};
+    if (positions < 0 || positions > m_.context()) return {model::Status::Error, "gemma4: positions past the context"};
+    cudaStreamSynchronize(src->stream_);
+    cudaStreamSynchronize(stream_);
+    std::string err;
+    uint64_t shared_bytes = 0;
+    const uint64_t full_cb = pooled_.full_cell_bytes();
+    if (full_cb > 0 && positions >= 2) {
+        shared_bytes = pooled_.share_full_prefix_from(src->pooled_, positions, m_.kv_pool(), err);
+        err.clear();
+    }
+    if (model::Result b = kv_back(positions); !b.ok()) return b;
+    // Copy only the short unshared tail [shared_bytes, positions * full_cb) of the full-layer cache D2D.
+    if (full_cb > 0) {
+        const uint64_t total_bytes = (uint64_t) positions * full_cb;
+        if (total_bytes > shared_bytes) {
+            if (cudaMemcpyAsync(pooled_.full_base() + shared_bytes, src->pooled_.full_base() + shared_bytes,
+                                (size_t) (total_bytes - shared_bytes), cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+                return {model::Status::Error, "gemma4: D2D full-KV tail copy failed"};
+        }
+    }
+    if (cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "gemma4: D2D cell copy sync failed"};
+    if (shared_bytes > 0) {
+        if (src->shared_prefix_id_ == 0 || src->shared_prefix_len_ > positions) {
+            src->shared_prefix_id_ = m_.next_prefix_id();
+            src->shared_prefix_len_ = positions;
+        }
+        shared_prefix_id_ = src->shared_prefix_id_;
+        shared_prefix_len_ = std::min(src->shared_prefix_len_, positions);
+    } else {
+        shared_prefix_id_ = 0;
+        shared_prefix_len_ = 0;
+    }
+    stale_ = false;
+    return {};
+}
+
+bool Session::vram_prefix_enabled() const {
+    return !pooled_.empty() && core::vmm::supported() && pooled_.full_cell_bytes() > 0;
+}
+
+int64_t Session::vram_prefix_match(const int32_t* tokens, int64_t n_tokens) {
+    if (!vram_prefix_enabled() || !tokens || n_tokens < 1024) return 0;
+    const std::lock_guard<std::mutex> lk(m_.vram_prefix_mu());
+    int64_t best = 0;
+    for (const auto& ent : m_.vram_prefixes()) {
+        if (ent.positions <= best || ent.positions > n_tokens) continue;
+        if (std::memcmp(ent.ids.data(), tokens, (size_t) ent.positions * sizeof(int32_t)) == 0)
+            best = ent.positions;
+    }
+    return best;
+}
+
+void Session::vram_prefix_pin(const int32_t* tokens, int64_t n_tokens) {
+    if (!vram_prefix_enabled() || stale_ || !tokens || n_tokens < 1024 || n_tokens > m_.context()) return;
+    const uint64_t full_cb = pooled_.full_cell_bytes();
+    if (full_cb == 0) return;
+    {
+        const std::lock_guard<std::mutex> lk(m_.vram_prefix_mu());
+        for (auto& ent : m_.vram_prefixes()) {
+            if (ent.positions == n_tokens && std::memcmp(ent.ids.data(), tokens, (size_t) n_tokens * sizeof(int32_t)) == 0) {
+                ent.last_used = ++m_.vram_prefix_clock();
+                shared_prefix_id_ = ent.prefix_id;
+                shared_prefix_len_ = n_tokens;
+                return;
+            }
+        }
+    }
+    cudaStreamSynchronize(stream_);
+    std::string err;
+    Gemma4Model::VramPrefixEntry ent;
+    ent.positions = n_tokens;
+    ent.pinned_bytes = pooled_.pin_full_prefix(n_tokens, ent.pinned_full, err);
+    if (ent.pinned_bytes == 0 || ent.pinned_full.empty()) {
+        basalt::log::warn("basalt gemma4", "vmm-cache: pin_full_prefix(%lld) skipped (%s)", (long long) n_tokens, err.c_str());
+        return;
+    }
+    const uint64_t total_full = (uint64_t) n_tokens * full_cb;
+    const size_t tail_bytes = total_full > ent.pinned_bytes ? (size_t) (total_full - ent.pinned_bytes) : 0;
+    if (tail_bytes > 0) {
+        if (cudaMalloc(&ent.tail_dev, tail_bytes) != cudaSuccess ||
+            cudaMemcpyAsync(ent.tail_dev, pooled_.full_base() + ent.pinned_bytes, tail_bytes, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
+            cudaGetLastError();
+            return;
+        }
+        ent.tail_bytes = tail_bytes;
+    }
+    // Capture the SWA rings' active window cells at `n_tokens` directly into a compact VRAM buffer.
+    core::RunningState rs;
+    if (!running_state(n_tokens, true, rs).ok()) return;
+    size_t rbytes = 0;
+    for (const auto& rg : rs.regions) rbytes += rg.bytes;
+    if (rbytes > 0) {
+        if (cudaMalloc(&ent.ring_dev, rbytes) != cudaSuccess) {
+            cudaGetLastError();
+            return;
+        }
+        size_t off = 0;
+        for (const auto& rg : rs.regions) {
+            if (rg.bytes == 0) continue;
+            if (cudaMemcpyAsync(static_cast<uint8_t*>(ent.ring_dev) + off, rg.dev, rg.bytes, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
+                cudaGetLastError();
+                return;
+            }
+            off += rg.bytes;
+        }
+        ent.ring_bytes = rbytes;
+    }
+    // Pre-derive chunk-major FP16 K + pre-transposed key-permuted FP8 Vt for Hybrid Cascade TC Attention (once per root!).
+    uint64_t cascade_bytes = 0;
+    const int64_t ckeys = n_tokens & ~(int64_t) 31;
+    if (m_.kv_type() == KvType::F8 && ckeys >= 256) {
+        bool c_ok = true;
+        for (int l = 0; l < g_.n_layers && c_ok; ++l) {
+            if (g_.swa[(size_t) l]) continue;
+            const LayerShape s = g_.shape(l);
+            if (!s.one || s.hd != 512) continue;
+            Gemma4Model::FullLayerCascade fc;
+            fc.layer = l;
+            fc.n_keys = ckeys;
+            const size_t kb = cascade_k_bytes(ckeys, s.n_kv);
+            const size_t vb = (size_t) ckeys * (size_t) s.n_kv * 512 * sizeof(uint8_t);
+            if (cudaMalloc(&fc.k_i8, kb) != cudaSuccess || cudaMalloc(&fc.v_t_fp8, vb) != cudaSuccess) {
+                cudaGetLastError();
+                if (fc.k_i8) cudaFree(fc.k_i8);
+                if (fc.v_t_fp8) cudaFree(fc.v_t_fp8);
+                c_ok = false;
+                break;
+            }
+            fc.bytes = kb + vb;
+            try {
+                derive_prefix_kv_cascade(caches_[(size_t) l], m_.layer(l).k_norm, m_.layer(l).rope, s, m_.kv_type(), ckeys,
+                                         fc.k_i8, fc.v_t_fp8, stream_);
+            } catch (const std::exception&) {
+                cudaFree(fc.k_i8);
+                cudaFree(fc.v_t_fp8);
+                c_ok = false;
+                break;
+            }
+            cascade_bytes += fc.bytes;
+            ent.cascade_kv.push_back(fc);
+        }
+        if (!c_ok) {
+            for (auto& fc : ent.cascade_kv) {
+                if (fc.k_i8) cudaFree(fc.k_i8);
+                if (fc.v_t_fp8) cudaFree(fc.v_t_fp8);
+            }
+            ent.cascade_kv.clear();
+            cascade_bytes = 0;
+        }
+    }
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return;
+    ent.ids.assign(tokens, tokens + n_tokens);
+    ent.prefix_id = m_.next_prefix_id();
+    ent.vram_bytes = ent.pinned_bytes + ent.tail_bytes + ent.ring_bytes + cascade_bytes;
+    const std::lock_guard<std::mutex> lk(m_.vram_prefix_mu());
+    auto& list = m_.vram_prefixes();
+    while (!list.empty() && (list.size() >= Gemma4Model::kVramPrefixMaxEntries ||
+                             m_.vram_prefix_bytes() + ent.vram_bytes > Gemma4Model::kVramPrefixMaxBytes)) {
+        auto victim = std::min_element(list.begin(), list.end(),
+                                       [](const auto& a, const auto& b) { return a.last_used < b.last_used; });
+        m_.vram_prefix_bytes() = m_.vram_prefix_bytes() > victim->vram_bytes ? m_.vram_prefix_bytes() - victim->vram_bytes : 0;
+        list.erase(victim);
+    }
+    ent.last_used = ++m_.vram_prefix_clock();
+    const uint64_t pid = ent.prefix_id;
+    const uint64_t vb = ent.vram_bytes;
+    const uint64_t pb = ent.pinned_bytes;
+    m_.vram_prefix_bytes() += vb;
+    list.push_back(std::move(ent));
+    shared_prefix_id_ = pid;
+    shared_prefix_len_ = n_tokens;
+    basalt::log::info("basalt gemma4", "vmm-cache: pinned VRAM root prefix #%llu (%lld tokens, %.1f MiB zero-copy VMM + %.1f MiB tail/ring; %zu roots, %.1f MiB total)",
+                      (unsigned long long) pid, (long long) n_tokens, (double) pb / 1048576.0,
+                      (double) (vb - pb) / 1048576.0, list.size(), (double) m_.vram_prefix_bytes() / 1048576.0);
+}
+
+model::Result Session::vram_prefix_restore(const int32_t* tokens, int64_t prefix_tokens) {
+    if (!vram_prefix_enabled() || !tokens || prefix_tokens < 1024)
+        return {model::Status::Error, "gemma4: VRAM prefix restore unavailable"};
+    std::vector<core::ElasticArray::PinnedExtent> pinned_copy;
+    uint64_t pinned_bytes = 0;
+    const void* tail_dev = nullptr;
+    size_t tail_bytes = 0;
+    const void* ring_dev = nullptr;
+    size_t ring_bytes = 0;
+    uint64_t pid = 0;
+    {
+        const std::lock_guard<std::mutex> lk(m_.vram_prefix_mu());
+        for (auto& ent : m_.vram_prefixes()) {
+            if (ent.positions == prefix_tokens && std::memcmp(ent.ids.data(), tokens, (size_t) prefix_tokens * sizeof(int32_t)) == 0) {
+                ent.last_used = ++m_.vram_prefix_clock();
+                pinned_copy = ent.pinned_full;
+                pinned_bytes = ent.pinned_bytes;
+                tail_dev = ent.tail_dev;
+                tail_bytes = ent.tail_bytes;
+                ring_dev = ent.ring_dev;
+                ring_bytes = ent.ring_bytes;
+                pid = ent.prefix_id;
+                break;
+            }
+        }
+    }
+    if (pinned_copy.empty()) return {model::Status::Error, "gemma4: VRAM root prefix no longer cached"};
+    cudaStreamSynchronize(stream_);
+    std::string err;
+    const uint64_t attached = pooled_.attach_pinned_full(pinned_copy, m_.kv_pool(), err);
+    if (attached != pinned_bytes)
+        return {model::Status::Error, "gemma4: attach_pinned_full failed: " + err};
+    if (model::Result b = kv_back(prefix_tokens); !b.ok()) return b;
+    if (tail_bytes > 0 && tail_dev) {
+        if (cudaMemcpyAsync(pooled_.full_base() + pinned_bytes, tail_dev, tail_bytes, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+            return {model::Status::Error, "gemma4: VRAM root tail D2D restore failed"};
+    }
+    if (ring_bytes > 0 && ring_dev) {
+        core::RunningState rs;
+        if (model::Result r = running_state(prefix_tokens, false, rs); !r.ok()) return r;
+        size_t off = 0;
+        for (const auto& rg : rs.regions) {
+            if (rg.bytes == 0) continue;
+            if (off + rg.bytes > ring_bytes) return {model::Status::Error, "gemma4: VRAM root ring size mismatch"};
+            if (cudaMemcpyAsync(rg.dev, static_cast<const uint8_t*>(ring_dev) + off, rg.bytes, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+                return {model::Status::Error, "gemma4: VRAM root ring D2D restore failed"};
+            off += rg.bytes;
+        }
+    }
+    if (cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "gemma4: VRAM root restore sync failed"};
+    hist_.assign(tokens, tokens + prefix_tokens);
+    shared_prefix_id_ = pid;
+    shared_prefix_len_ = prefix_tokens;
+    win_rows_ = 0;
+    head_rows_ = 0;
+    batch_logits_ = nullptr;
+    stale_ = false;
+    return {};
+}
+
 // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
 model::Result Session::kv_back(int64_t positions) {
     if (pooled_.empty()) return {};
@@ -140,15 +405,16 @@ model::Result Session::kv_back(int64_t positions) {
     return {refused ? model::Status::Refused : model::Status::Error, "gemma4: " + err};
 }
 
-// a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
+// Give back pages past `positions`; keep captured CUDA graphs alive across idle slot handoffs.
 void Session::kv_trim(int64_t positions) {
     if (pooled_.empty()) return;
     if (positions <= 0) {
         cudaStreamSynchronize(stream_);
-        graphs_.clear();
-        direct_.clear();
-        ds_.graphs.clear();
-        ds_.direct.clear();
+        shared_prefix_id_ = 0;
+        shared_prefix_len_ = 0;
+        batch_logits_ = nullptr;
+    } else if (positions < shared_prefix_len_) {
+        shared_prefix_len_ = positions;
     }
     pooled_.trim(positions, m_.kv_pool());
 }

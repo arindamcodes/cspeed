@@ -175,6 +175,120 @@ __global__ void __launch_bounds__(kThreads) merge_kernel(const float* __restrict
     merge_stage(logits, n_vocab, picks, top, out, scratch, (int) blockIdx.x, (int) threadIdx.x);
 }
 
+// Fused single-pass greedy argmax + exp-sum per 2048-float chunk using float4 LDG.128 directly in registers (no s_x!).
+__global__ void __launch_bounds__(kThreads)
+greedy_lp_chunk_kernel(const float* __restrict__ logits, int n_vocab, float* __restrict__ scratch) {
+    __shared__ float s_v[kWarps];
+    __shared__ int s_i[kWarps];
+    __shared__ double s_d[kWarps];
+    const int chunk = (int) blockIdx.x;
+    const int row = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+    const int i0 = chunk * kLogprobChunk;
+    const int n = min(kLogprobChunk, n_vocab - i0);
+    const float* src = logits + (size_t) row * (size_t) n_vocab + i0;
+
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    double sum = 0.0;
+    if (n == kLogprobChunk && (((uintptr_t) src) & 15) == 0) {
+        // Fast path: 256 threads x 2 float4 = 2048 floats held in registers (zero smem roundtrip!).
+        const int idx0 = tid * 4;
+        const int idx1 = (tid + kThreads) * 4;
+        const float4 v0 = *reinterpret_cast<const float4*>(src + idx0);
+        const float4 v1 = *reinterpret_cast<const float4*>(src + idx1);
+        auto upd = [&](float v, int id) {
+            if (better(v, id, bv, bi)) { bv = v; bi = id; }
+        };
+        upd(v0.x, i0 + idx0);     upd(v0.y, i0 + idx0 + 1);
+        upd(v0.z, i0 + idx0 + 2); upd(v0.w, i0 + idx0 + 3);
+        upd(v1.x, i0 + idx1);     upd(v1.y, i0 + idx1 + 1);
+        upd(v1.z, i0 + idx1 + 2); upd(v1.w, i0 + idx1 + 3);
+        block_best(bv, bi, s_v, s_i, tid);
+        const float mx = bv;
+        if (isfinite(mx)) {
+            sum = (double) expf(v0.x - mx) + (double) expf(v0.y - mx) + (double) expf(v0.z - mx) + (double) expf(v0.w - mx) +
+                  (double) expf(v1.x - mx) + (double) expf(v1.y - mx) + (double) expf(v1.z - mx) + (double) expf(v1.w - mx);
+        } else if (mx > 0.0f) {
+            sum = (v0.x == mx ? 1.0 : 0.0) + (v0.y == mx ? 1.0 : 0.0) + (v0.z == mx ? 1.0 : 0.0) + (v0.w == mx ? 1.0 : 0.0) +
+                  (v1.x == mx ? 1.0 : 0.0) + (v1.y == mx ? 1.0 : 0.0) + (v1.z == mx ? 1.0 : 0.0) + (v1.w == mx ? 1.0 : 0.0);
+        }
+    } else {
+        __shared__ float s_x[kLogprobChunk];
+        for (int i = tid; i < n; i += kThreads) {
+            const float v = src[i];
+            s_x[i] = v;
+            if (better(v, i0 + i, bv, bi)) { bv = v; bi = i0 + i; }
+        }
+        block_best(bv, bi, s_v, s_i, tid);
+        const float mx = bv;
+        if (isfinite(mx)) {
+            for (int i = tid; i < n; i += kThreads) sum += (double) expf(s_x[i] - mx);
+        } else if (mx > 0.0f) {
+            for (int i = tid; i < n; i += kThreads) sum += s_x[i] == mx ? 1.0 : 0.0;
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if ((tid & 31) == 0) s_d[tid >> 5] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        double total = 0.0;
+        for (int w = 0; w < kWarps; ++w) total += s_d[w];
+        float* part = scratch + ((size_t) row * row_logprobs_chunks(n_vocab) + chunk) * kPart;
+        part[0] = bv;
+        reinterpret_cast<int32_t*>(part)[1] = bi;
+        reinterpret_cast<double*>(part)[1] = total;
+    }
+}
+
+__global__ void __launch_bounds__(kThreads)
+greedy_lp_merge_kernel(int n_vocab, int32_t* __restrict__ picks_out, float* __restrict__ out,
+                       const float* __restrict__ scratch) {
+    __shared__ float s_v[kWarps];
+    __shared__ int s_i[kWarps];
+    __shared__ double s_c[(kMaxVocab + kLogprobChunk - 1) / kLogprobChunk];
+    const int row = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int nc = row_logprobs_chunks(n_vocab);
+    const float* parts = scratch + (size_t) row * nc * kPart;
+
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int c = tid; c < nc; c += kThreads) {
+        const float* p = parts + (size_t) c * kPart;
+        const float cmx = p[0];
+        const int cid = reinterpret_cast<const int32_t*>(p)[1];
+        if (better(cmx, cid, bv, bi)) { bv = cmx; bi = cid; }
+    }
+    block_best(bv, bi, s_v, s_i, tid);
+    const float mx = bv;
+    for (int c = tid; c < nc; c += kThreads) {
+        const float* p = parts + (size_t) c * kPart;
+        const float cmx = p[0];
+        const double csum = reinterpret_cast<const double*>(p)[1];
+        if (isfinite(mx)) {
+            s_c[c] = isfinite(cmx) ? csum * exp((double) cmx - (double) mx) : 0.0;
+        } else if (mx > 0.0f) {
+            s_c[c] = cmx == mx ? csum : 0.0;
+        } else {
+            s_c[c] = 0.0;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        double sum = 0.0;
+        for (int c = 0; c < nc; ++c) sum += s_c[c];
+        const double lse = isfinite(mx) ? ((double) mx + log(sum)) : (mx > 0.0f ? (double) INFINITY : (double) -INFINITY);
+        const double inf_lp = (mx > 0.0f && sum > 0.0) ? (sum > 1.0 ? -log(sum) : 0.0) : (double) -INFINITY;
+        picks_out[row] = bi < n_vocab ? bi : 0;
+        float* o = out + (size_t) row * kLogprobStride;
+        if (isfinite(mx)) o[0] = (float) (-log(sum));
+        else if (mx > 0.0f) o[0] = (float) inf_lp;
+        else o[0] = -INFINITY;
+        o[1] = (float) lse;
+    }
+}
+
 }  // namespace
 
 void row_logprobs(const float* logits, int n_rows, int n_vocab, const int32_t* picks, int top, float* out, float* scratch,
@@ -185,6 +299,15 @@ void row_logprobs(const float* logits, int n_rows, int n_vocab, const int32_t* p
     chunk_kernel<<<dim3((unsigned) row_logprobs_chunks(n_vocab), (unsigned) n_rows), kThreads, 0, st>>>(logits, n_vocab, top,
                                                                                                         scratch);
     merge_kernel<<<n_rows, kThreads, 0, st>>>(logits, n_vocab, picks, top, out, scratch);
+}
+
+void greedy_logprobs(const float* logits, int n_rows, int n_vocab, int32_t* picks_out, float* out, float* scratch,
+                     void* stream) {
+    if (n_rows <= 0 || n_vocab <= 0 || n_vocab > kMaxVocab) return;
+    const cudaStream_t st = (cudaStream_t) stream;
+    greedy_lp_chunk_kernel<<<dim3((unsigned) row_logprobs_chunks(n_vocab), (unsigned) n_rows), kThreads, 0, st>>>(
+        logits, n_vocab, scratch);
+    greedy_lp_merge_kernel<<<n_rows, kThreads, 0, st>>>(n_vocab, picks_out, out, scratch);
 }
 
 }  // namespace basalt::kernels

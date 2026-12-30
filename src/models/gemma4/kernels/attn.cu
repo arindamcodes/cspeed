@@ -34,7 +34,9 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 __device__ __forceinline__ const SegKv& seg_kv(const KvSegs& kv, int row) {
-    return kv.c[kv.at.n > 0 ? bk::seg_of(kv.at, row) : 0];
+    const bk::WindowSegs& at = kv.at_d ? *kv.at_d : kv.at;
+    const SegKv* c = kv.c_d ? kv.c_d : kv.c;
+    return c[at.n > 0 ? bk::seg_of(at, row) : 0];
 }
 
 template <int D>
@@ -229,7 +231,7 @@ void rope_tables(int hd, int rot, double base, int64_t positions, float* lo, flo
     }
 }
 
-size_t attn_scratch_floats(int rows, int n_head, int hd) { return (size_t) rows * n_head * kMaxChunks * (hd + 2); }
+size_t attn_scratch_floats(int rows, int n_head, int hd) { return (size_t) rows * n_head * kMaxChunks * (hd + 4); }
 
 void derive_keys(const SegKv& kv, const float* k_norm, RopeTab rope, const LayerShape& sh, KvType kv_type, int64_t n,
                  void* k16, void* v16, void* stream) {

@@ -22,6 +22,13 @@ namespace basalt::models::gemma4 {
 class Gemma4Model;
 struct Geometry;
 
+/// Optional pre-derived Cascade prefix tables for fast post-prefix tail prefill (eliminating redundant derive_keys).
+struct PromptCascade {
+    int64_t prefix_keys = 0;
+    std::vector<const uint8_t*> k_i8;      // [n_layers]
+    std::vector<const uint8_t*> v_t_fp8;   // [n_layers]
+};
+
 /// The prompt path's buffers, shared by the model's sessions (one read at a time), and its chunk forward.
 class PromptPath {
 public:
@@ -44,7 +51,8 @@ public:
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
     /// (model/beside.hpp), at most two slices in flight.
-    void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
+    void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
+               const PromptCascade* cascade = nullptr);
     /// The stream a chunk read beside decode windows runs on (the greatest priority: the windows take what it leaves).
     cudaStream_t beside_stream() const { return beside_; }
     /// One picture: its `rows` (at most kChunk) embedding rows (host [rows][n_embd]) at positions pos0.., as chunk() reads
@@ -55,7 +63,8 @@ private:
     // positions pos0.. (and the tokens, when given) to the card
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     // the layers over the chunk's rows in x_, the positions staged
-    void layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
+    void layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
+                const PromptCascade* cascade = nullptr);
     struct Carve;
     void layout(Carve& c, const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8);
     // layer l's RAM experts into staging buffer l % 2, once the layer that read it last is done
@@ -84,6 +93,9 @@ private:
     float* h_ = nullptr;                                                      // the experts' H [C k][n_ff_exp]
     float* ex_ = nullptr;                                                     // the experts' outputs [C k][E]
     void *k16_ = nullptr, *v16_ = nullptr;   // a full layer's keys (and an E4M3 cache's values) as fp16, [context][n_kv][hd]
+    size_t kv16_bytes_ = 0;                  // contiguous bytes spanning k16_ (+ v16_), reused as Cascade scratch on short tails
+    CascadePlan* cascade_plan_d_ = nullptr;
+    CascadePlan* cascade_plan_h_ = nullptr;
     unsigned long long* tabs_ = nullptr;    // [layer][n_expert] each expert's blob for the products: its card slot or its staging
     // the staging of the experts off the card (begin .. end): two buffers of the most a layer has, a copy stream, and per
     // layer its RAM experts (staging index, host blob, bytes)
@@ -96,6 +108,7 @@ private:
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;                        // experts a buffer holds
     bool began_ = false;                     // begin ran (end gives the copies beside the homes back)
+    bool gpu_tabs_ready_ = false;            // all experts resident on GPU: tabs_ uploaded once, skip per-chunk sync
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {};
     cudaEvent_t pace_[2] = {};           // a paced chunk's last two slices

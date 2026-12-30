@@ -149,7 +149,11 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, 1) attn_mma_kernel(
         if (ch >= sp.chunks) return;
         kmin = (int) (sp.lo + ch * sp.len);
         kmax = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
-        cache = a.kv.c[a.kv.at.n > 0 ? bk::seg_of(a.kv.at, r) : 0];
+        {
+            const bk::WindowSegs& at = a.kv.at_d ? *a.kv.at_d : a.kv.at;
+            const SegKv* ctab = a.kv.c_d ? a.kv.c_d : a.kv.c;
+            cache = ctab[at.n > 0 ? bk::seg_of(at, r) : 0];
+        }
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
             const int rr = g + 8 * e;

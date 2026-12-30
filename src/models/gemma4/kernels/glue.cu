@@ -67,6 +67,27 @@ __global__ void __launch_bounds__(kThreads) embed_kernel(const uint16_t* table, 
         out[(size_t) r * width + i] = __uint_as_float((uint32_t) row[i] << 16) * scale;
 }
 
+__global__ void __launch_bounds__(kThreads) embed_strided_kernel(const uint16_t* table, const int32_t* __restrict__ tokens,
+                                                                  int width, int64_t ld_out, float scale, float* __restrict__ out) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int r = blockIdx.x;
+    const uint16_t* row = table + (size_t) tokens[r] * width;
+    float* dst = out + (size_t) r * ld_out;
+    for (int i = threadIdx.x; i < width; i += kThreads)
+        dst[i] = __uint_as_float((uint32_t) row[i] << 16) * scale;
+}
+
+__global__ void __launch_bounds__(kThreads) gather_strided_kernel(const float* const* __restrict__ src_ptrs, int width,
+                                                                   int64_t ld_out, float* __restrict__ out) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int r = blockIdx.x;
+    const float* src = src_ptrs[r];
+    float* dst = out + (size_t) r * ld_out;
+    for (int i = threadIdx.x; i < width; i += kThreads) dst[i] = src[i];
+}
+
 __global__ void __launch_bounds__(kThreads) add_norm_kernel(float* __restrict__ x, const float* __restrict__ y,
                                                              const float* __restrict__ w, float eps, int width) {
     bk::pdl_wait();
@@ -165,6 +186,95 @@ __global__ void softcap_kernel(float* __restrict__ x, int64_t n, float cap) {
         x[i] = cap * tanhf(x[i] * inv);
 }
 
+__device__ __forceinline__ unsigned cvt_tf32(float x) {
+    unsigned r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+    return r;
+}
+
+__device__ __forceinline__ void router_cp16(void* dst, const void* src) {
+    const unsigned addr = (unsigned) __cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(addr), "l"(src));
+}
+
+// 1-warp/block TF32 Tensor-Core GEMM (BM=16, BN=8, BK=32, 2-stage cp.async, 0 bank conflicts, 0 __syncthreads).
+// Saturates all 188 SMs for decode-batch MoE routers (e.g. 205x128x1536 -> 208 blocks, ~6 us/layer).
+__global__ void __launch_bounds__(32, 8)
+router_gemm_tf32_kernel(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
+                        int T, int N, int K) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    constexpr int BK = 32;
+    constexpr int LD = BK + 4;   // 36 floats == 4 banks mod 32 -> 0 bank conflicts!
+    __shared__ __align__(16) float xs[2][16][LD];
+    __shared__ __align__(16) float ws[2][8][LD];
+
+    const int lane = (int) threadIdx.x;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int t0 = (int) blockIdx.x * 16;
+    const int n0 = (int) blockIdx.y * 8;
+    const int n_stages = K / BK;
+
+    const auto issue = [&](int buf, int stg) {
+        const int k0 = stg * BK;
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int q = lane + it * 32;
+            const int r = q >> 3;
+            const int k4 = (q & 7) << 2;
+            router_cp16(&xs[buf][r][k4], x + (size_t) min(t0 + r, T - 1) * K + k0 + k4);
+        }
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int q = lane + it * 32;
+            const int r = q >> 3;
+            const int k4 = (q & 7) << 2;
+            router_cp16(&ws[buf][r][k4], w + (size_t) min(n0 + r, N - 1) * K + k0 + k4);
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+
+    if (n_stages > 0) issue(0, 0);
+    float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
+    for (int stg = 0; stg < n_stages; ++stg) {
+        const int cur = stg & 1;
+        if (stg + 1 < n_stages) {
+            issue(cur ^ 1, stg + 1);
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        }
+        __syncwarp();
+#pragma unroll
+        for (int k = 0; k < BK; k += 8) {
+            const unsigned a0 = cvt_tf32(xs[cur][g][k + t]);
+            const unsigned a1 = cvt_tf32(xs[cur][g + 8][k + t]);
+            const unsigned a2 = cvt_tf32(xs[cur][g][k + t + 4]);
+            const unsigned a3 = cvt_tf32(xs[cur][g + 8][k + t + 4]);
+            const unsigned b0 = cvt_tf32(ws[cur][g][k + t]);
+            const unsigned b1 = cvt_tf32(ws[cur][g][k + t + 4]);
+            asm volatile(
+                "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+        __syncwarp();
+    }
+
+    const int n_a = n0 + 2 * t;
+    const int n_b = n_a + 1;
+    if (t0 + g < T) {
+        if (n_a < N) y[(size_t) (t0 + g) * N + n_a] = c0;
+        if (n_b < N) y[(size_t) (t0 + g) * N + n_b] = c1;
+    }
+    if (t0 + g + 8 < T) {
+        if (n_a < N) y[(size_t) (t0 + g + 8) * N + n_a] = c2;
+        if (n_b < N) y[(size_t) (t0 + g + 8) * N + n_b] = c3;
+    }
+}
+
 constexpr int kRingThreads = 256;
 
 // One block: the rows with a pair off the card, then (when any) the ticket, the choices, those rows' inputs and the ring.
@@ -232,6 +342,21 @@ void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int widt
     check("embed_rows");
 }
 
+void embed_rows_strided(const uint16_t* table, const int32_t* tokens, int rows, int width, int64_t ld_out, float scale,
+                        float* out, void* stream) {
+    if (rows <= 0) return;
+    bk::launch_pdl(embed_strided_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, table, tokens, width,
+                   ld_out, scale, out);
+    check("embed_rows_strided");
+}
+
+void gather_rows_strided(const float* const* src_ptrs, int rows, int width, int64_t ld_out, float* out, void* stream) {
+    if (rows <= 0) return;
+    bk::launch_pdl(gather_strided_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, src_ptrs, width,
+                   ld_out, out);
+    check("gather_rows_strided");
+}
+
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream) {
     if (rows <= 0) return;
     bk::launch_pdl(add_norm_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, x, y, w, eps, width);
@@ -273,6 +398,13 @@ void softcap(float* x, int64_t n, float cap, void* stream) {
     if (n <= 0) return;
     bk::launch_pdl(softcap_kernel, dim3(1024), dim3(256), 0, (cudaStream_t) stream, x, n, cap);
     check("softcap");
+}
+
+void router_gemm_tf32(const float* x, const float* w, float* y, int rows, int n_expert, int width, void* stream) {
+    if (rows <= 0 || n_expert <= 0) return;
+    const dim3 grid((unsigned) ((rows + 15) / 16), (unsigned) ((n_expert + 7) / 8));
+    bk::launch_pdl(router_gemm_tf32_kernel, grid, dim3(32), 0, (cudaStream_t) stream, x, w, y, rows, n_expert, width);
+    check("router_gemm_tf32");
 }
 
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* xr, const float* w, int width,

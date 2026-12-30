@@ -34,12 +34,16 @@ void gemm(const uint8_t* w, int64_t w_rows, int64_t w_cols, const float* w_scale
           int64_t ld_dst, Epilogue epi, void* stream);
 
 /// One weight matrix of a segmented product: the same contract as gemm's w, w_rows, w_scale, dst, ld_dst.
+/// Optional `row_scales` (FP32 [rows]) replaces `w_scale` for per-row scaled FP8 matrices (e.g. output head),
+/// and optional `softcap > 0` fuses `cap * tanh(y / cap)` in the FP32 epilogue.
 struct Segment {
     const uint8_t* w;
     int64_t rows;
     const float* w_scale;
     void* dst;   // FP32 or BF16, as the epilogue says
     int64_t ld_dst;
+    const float* row_scales = nullptr;
+    float softcap = 0.0f;
 };
 /// One product over up to three weight matrices that share the activations (GDN qkv + z, attention q + k + v): every
 /// segment gets what a gemm of it alone would give (bitwise), in one launch.

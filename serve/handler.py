@@ -92,13 +92,13 @@ V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_token
 # page: they stay on the web listener, and the page reaches the client APIs on the API origin it is given. The health
 # checks answer on both: a proxy in front of the API reads them as much as a watcher of the page does.
 WEB_PATHS = frozenset({
-    "", "/api-monitor", "/status",
+    "", "/console", "/api-monitor", "/status", "/impact",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
     "/load", "/unload", "/sleep", "/wake", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
 })
-WEB_PREFIXES = ("/web/", "/fonts/")
+WEB_PREFIXES = ("/web/", "/fonts/", "/impact/")
 BOTH_PATHS = frozenset({"/health", "/api/health", "/openapi.json", "/docs", "/redoc"})
 
 
@@ -377,6 +377,46 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
 
+        def _proxy_impact(self, path: str, method: str):
+            """Reverse-proxy /, /impact, and /impact/api/* to the isolated CogitX-Speed Impact service on 127.0.0.1:8002."""
+            import urllib.request
+            import urllib.error
+            if path in ("", "/impact"):
+                sub = "/"
+            elif path.startswith("/impact/"):
+                sub = path[len("/impact"):]
+            else:
+                sub = path or "/"
+            target = "http://127.0.0.1:8002" + sub
+            data = None
+            headers = {}
+            if method == "POST":
+                try:
+                    data = self._body(CONTROL_BODY_MAX) or b"{}"
+                except Exception as e:
+                    return self._json(400, {"error": {"message": str(e)}})
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(target, data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=12.0) as resp:
+                    body = resp.read()
+                    ct = resp.headers.get("Content-Type", "application/json; charset=utf-8")
+                    self.send_response(resp.status)
+                    self.send_header("Content-Type", ct)
+                    self.send_header("Cache-Control", "no-store, no-cache")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+            except urllib.error.HTTPError as e:
+                body = e.read()
+                self.send_response(e.code)
+                self.send_header("Content-Type", e.headers.get("Content-Type", "application/json"))
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception as e:
+                self._json(503, {"error": {"message": f"impact dashboard unavailable: {e}"}})
+
         @starting_guard
         def do_GET(self):
             path = request_path(self.path)
@@ -426,7 +466,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
+            if path in ("", "/impact") or path.startswith("/impact/"):
+                return self._proxy_impact(path, "GET")
+            if path in ("/console", "/api-monitor"):        # one shell serves both views; it is inert without the data, so it needs no key
                 body = (ROOT / "serve" / "web" / "index.html").read_bytes()
                 if api_script:                              # split ports: before any script, where the client APIs are
                     body = body.replace(b"<script", api_script + b"<script", 1)
@@ -579,6 +621,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             own_what = OWN_PAGE_ROUTES.get(path)
             if own_what is not None and not self._own_page(own_what):
                 return
+            if path == "/impact" or path.startswith("/impact/"):
+                return self._proxy_impact(path, "POST")
             if path in ("/unload", "/load", "/api/monitor/clear") and not self._control_body():
                 return
             if path == "/api/monitor/clear":

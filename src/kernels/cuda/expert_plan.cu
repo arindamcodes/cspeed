@@ -95,7 +95,7 @@ __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* _
 }
 
 // ---- moe_sort: a stable counting sort of a prompt chunk's (row, slot) pairs by expert
-constexpr int kSortPairs = 1024;   // pairs a counting block takes
+constexpr int kSortPairs = 256;    // pairs a counting block takes (higher parallelism for decode-batch scatter)
 constexpr int kMaxExpert = 512;
 int sort_blocks(int pairs) { return (pairs + kSortPairs - 1) / kSortPairs; }
 

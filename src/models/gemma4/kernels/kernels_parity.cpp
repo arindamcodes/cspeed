@@ -8,6 +8,7 @@
 #include "basalt/models/gemma4/kernels.hpp"
 
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -672,6 +673,537 @@ void fused_checks(std::mt19937& rng) {
         cudaFree(q);
 }
 
+void cascade_check_and_bench(std::mt19937& rng) {
+    const LayerShape sh{16, 2, 512, 64, 0, true};
+    const int hd = sh.hd, nq = sh.n_head, nk = sh.n_kv, G = nq / nk;
+    const int qd = nq * hd, kd = nk * hd;
+    const int prefix = 2048, tail = 137, n_seg = 12, rows_per_seg = 4;
+    const int total_rows = n_seg * rows_per_seg;
+    const int P = prefix + tail;
+    std::vector<float> qn = randv(hd, rng, 0.3f), kn = randv(hd, rng, 0.3f);
+    for (float& x : qn) x += 1.f;
+    for (float& x : kn) x += 1.f;
+    std::vector<float> lo(rope_lo_floats(hd)), hi(rope_hi_floats(hd, 131072));
+    rope_tables(hd, sh.rot, 1e6, 131072, lo.data(), hi.data());
+    float *dqn = dev(qn), *dkn = dev(kn), *dlo = dev(lo), *dhi = dev(hi);
+
+    // Build shared prefix KV (FP8) + per-segment unique tails
+    uint8_t* kv_shared = nullptr;
+    cudaMalloc(&kv_shared, (size_t) P * kd);
+    std::vector<float> q_pref = randv((size_t) prefix * qd, rng, 1.5f);
+    std::vector<float> k_pref = randv((size_t) prefix * kd, rng, 1.5f);
+    float *dqp_in = dev(q_pref), *dkp_in = dev(k_pref), *dqp_out = nullptr;
+    cudaMalloc(&dqp_out, (size_t) prefix * qd * 4);
+    std::vector<int32_t> ppos(prefix);
+    for (int i = 0; i < prefix; ++i) ppos[i] = i;
+    int32_t* dppos = nullptr;
+    cudaMalloc(&dppos, (size_t) prefix * 4);
+    cudaMemcpy(dppos, ppos.data(), (size_t) prefix * 4, cudaMemcpyHostToDevice);
+    {
+        Prep pr;
+        pr.q = dqp_in, pr.k = dkp_in, pr.ldq = qd, pr.ldk = kd, pr.pos = dppos;
+        pr.q_norm = dqn, pr.k_norm = dkn, pr.rope = {dlo, dhi}, pr.sh = sh, pr.kv_type = KvType::F8;
+        pr.q_out = dqp_out;
+        pr.kv.c[0] = {kv_shared, nullptr, P, 0, 0};
+        attn_prep(pr, prefix, nullptr);
+    }
+    uint8_t* k_i8 = nullptr;
+    uint8_t* v_t_fp8 = nullptr;
+    cudaMalloc(&k_i8, cascade_k_bytes(prefix, nk));
+    cudaMalloc(&v_t_fp8, (size_t) prefix * nk * hd);
+    derive_prefix_kv_cascade({kv_shared, nullptr, P, 0, 0}, dkn, {dlo, dhi}, sh, KvType::F8, prefix, k_i8, v_t_fp8, nullptr);
+
+    // 12 segments: 10 share `prefix`, 2 are independent
+    std::vector<uint8_t*> seg_kv(n_seg, nullptr);
+    for (int s = 0; s < n_seg; ++s) {
+        cudaMalloc(&seg_kv[s], (size_t) P * kd);
+        cudaMemcpy(seg_kv[s], kv_shared, (size_t) prefix * kd, cudaMemcpyDeviceToDevice);
+        std::vector<float> qt = randv((size_t) tail * qd, rng, 1.5f);
+        std::vector<float> kt = randv((size_t) tail * kd, rng, 1.5f);
+        float *dqt = dev(qt), *dkt = dev(kt);
+        std::vector<int32_t> tpos(tail);
+        for (int i = 0; i < tail; ++i) tpos[i] = prefix + i;
+        int32_t* dtpos = nullptr;
+        cudaMalloc(&dtpos, (size_t) tail * 4);
+        cudaMemcpy(dtpos, tpos.data(), (size_t) tail * 4, cudaMemcpyHostToDevice);
+        Prep pr;
+        pr.q = dqt, pr.k = dkt, pr.ldq = qd, pr.ldk = kd, pr.pos = dtpos;
+        pr.q_norm = dqn, pr.k_norm = dkn, pr.rope = {dlo, dhi}, pr.sh = sh, pr.kv_type = KvType::F8;
+        pr.q_out = dqp_out;
+        pr.kv.c[0] = {seg_kv[s], nullptr, P, 0, 0};
+        attn_prep(pr, tail, nullptr);
+        cudaFree(dqt);
+        cudaFree(dkt);
+        cudaFree(dtpos);
+    }
+
+    // Prepare batch queries for total_rows at positions [P - rows_per_seg .. P - 1]
+    std::vector<float> qb = randv((size_t) total_rows * qd, rng, 1.5f);
+    std::vector<int32_t> bpos(total_rows);
+    basalt::kernels::WindowSegs wsegs{};
+    wsegs.n = n_seg;
+    for (int s = 0; s < n_seg; ++s) {
+        wsegs.row0[s] = s * rows_per_seg;
+        for (int r = 0; r < rows_per_seg; ++r) bpos[s * rows_per_seg + r] = P - rows_per_seg + r;
+    }
+    wsegs.row0[n_seg] = total_rows;
+    float *dqb = dev(qb), *dqb_prep = nullptr, *out_ref = nullptr, *out_cas = nullptr, *scr = nullptr;
+    int32_t* dbpos = nullptr;
+    cudaMalloc(&dqb_prep, (size_t) total_rows * qd * 4);
+    cudaMalloc(&out_ref, (size_t) total_rows * qd * 4);
+    cudaMalloc(&out_cas, (size_t) total_rows * qd * 4);
+    cudaMalloc(&scr, attn_scratch_floats(total_rows, nq, hd) * 4);
+    cudaMalloc(&dbpos, (size_t) total_rows * 4);
+    cudaMemcpy(dbpos, bpos.data(), (size_t) total_rows * 4, cudaMemcpyHostToDevice);
+    {
+        Prep pr;
+        pr.q = dqb, pr.ldq = qd, pr.pos = dbpos, pr.q_norm = dqn, pr.rope = {dlo, dhi}, pr.sh = sh, pr.kv_type = KvType::F8;
+        pr.q_out = dqb_prep, pr.q_only = true;
+        pr.kv.c[0] = {seg_kv[0], nullptr, P, 0, 0};
+        attn_prep(pr, total_rows, nullptr);
+    }
+
+    Attn a;
+    a.q = dqb_prep, a.pos = dbpos, a.k_norm = dkn, a.rope = {dlo, dhi}, a.sh = sh, a.kv_type = KvType::F8;
+    a.max_keys = P, a.scratch = scr, a.out = out_ref;
+    a.kv.at = wsegs;
+    for (int s = 0; s < n_seg; ++s) a.kv.c[s] = {seg_kv[s], nullptr, P, 0, 0};
+    attn_decode(a, total_rows, nullptr);
+
+    CascadePlan plan{};
+    plan.n_groups = 1;
+    plan.has_independent = 1;
+    const int grp_rows = 10 * rows_per_seg;
+    plan.groups[0] = {0, grp_rows, prefix, 0};
+    for (int s = 0; s < 10; ++s) {
+        plan.seg_prefix_keys[s] = prefix;
+        for (int r = 0; r < rows_per_seg; ++r) plan.row_ids[s * rows_per_seg + r] = (int16_t) (s * rows_per_seg + r);
+    }
+    plan.total_tiles = (grp_rows * G + kCascadeBM - 1) / kCascadeBM;
+    for (int t = 0; t < plan.total_tiles; ++t) plan.tiles[t] = {0, (uint16_t) t};
+    CascadePlan* plan_d = nullptr;
+    cudaMalloc(&plan_d, sizeof(CascadePlan));
+    cudaMemcpy(plan_d, &plan, sizeof(CascadePlan), cudaMemcpyHostToDevice);
+
+    CascadeAttn ca{};
+    ca.base = a;
+    ca.base.out = out_cas;
+    ca.plan_d = plan_d;
+    ca.total_tiles = plan.total_tiles;
+    ca.prefix_splits = 8;
+    ca.tail_splits = 8;
+    ca.n_segs = n_seg;
+    ca.max_seg_rows = rows_per_seg;
+    ca.has_independent = true;
+    ca.k_i8[0] = k_i8;
+    ca.v_t_fp8[0] = v_t_fp8;
+    attn_decode_cascade(ca, total_rows, nullptr);
+    cudaDeviceSynchronize();
+
+    std::vector<float> href = host(out_ref, (size_t) total_rows * qd), hcas = host(out_cas, (size_t) total_rows * qd);
+    double max_err = 0.0, max_indep_err = 0.0, rms_num = 0.0, rms_den = 0.0;
+    for (int r = 0; r < total_rows; ++r) {
+        for (int i = 0; i < qd; ++i) {
+            const double d = std::fabs((double) href[(size_t) r * qd + i] - (double) hcas[(size_t) r * qd + i]);
+            if (r < grp_rows) {
+                max_err = std::max(max_err, d);
+                rms_num += d * d;
+                rms_den += (double) href[(size_t) r * qd + i] * href[(size_t) r * qd + i];
+            } else {
+                max_indep_err = std::max(max_indep_err, d);
+            }
+        }
+    }
+    const double rel_rms = std::sqrt(rms_num / std::max(rms_den, 1e-12));
+    expect(rel_rms < 0.06 && max_indep_err == 0.0, "cascade INT8-QK/FP8-PV BM64-DB full layer (10 shared + 2 indep) vs attn_decode", rel_rms);
+    std::printf("  cascade detail: shared rel_rms=%.5f max_abs=%.5f, indep max_abs=%.6f\n", rel_rms, max_err, max_indep_err);
+
+    // Roofline benchmarks: 192 rows (64c x 3) and 320 rows (64c x 5) @ 120K ctx!
+    const int b_prefix = 119808, b_tail = 192, b_P = b_prefix + b_tail, b_rows = 320, b_segs = 64;
+    uint8_t *bk_i8 = nullptr, *bv_t_fp8 = nullptr, *bv_kv = nullptr;
+    float *bq = nullptr, *bscr = nullptr, *bout = nullptr;
+    int32_t* bbpos = nullptr;
+    cudaMalloc(&bk_i8, cascade_k_bytes(b_prefix, nk));
+    cudaMalloc(&bv_t_fp8, (size_t) b_prefix * nk * hd);
+    cudaMalloc(&bv_kv, (size_t) b_P * kd);
+    cudaMalloc(&bq, (size_t) b_rows * qd * 4);
+    cudaMalloc(&bscr, attn_scratch_floats(b_rows, nq, hd) * 4);
+    cudaMalloc(&bout, (size_t) b_rows * qd * 4);
+    cudaMalloc(&bbpos, (size_t) b_rows * 4);
+    cudaMemset(bk_i8, 0x10, cascade_k_bytes(b_prefix, nk));
+    cudaMemset(bv_t_fp8, 0x38, (size_t) b_prefix * nk * hd);
+    cudaMemset(bv_kv, 0x38, (size_t) b_P * kd);
+    cudaMemset(bq, 0, (size_t) b_rows * qd * 4);
+    std::vector<int32_t> bp(b_rows, b_P - 1);
+    cudaMemcpy(bbpos, bp.data(), bp.size() * 4, cudaMemcpyHostToDevice);
+
+    basalt::kernels::WindowSegs bwsegs{};
+    bwsegs.n = b_segs;
+    CascadePlan bplan{};
+    bplan.n_groups = 1;
+    bplan.has_independent = 0;
+    bplan.groups[0] = {0, b_rows, b_prefix, 0};
+    for (int s = 0; s < b_segs; ++s) {
+        bwsegs.row0[s] = s * 5;
+        bplan.seg_prefix_keys[s] = b_prefix;
+    }
+    bwsegs.row0[b_segs] = b_rows;
+    for (int r = 0; r < b_rows; ++r) bplan.row_ids[r] = (int16_t) r;
+    bplan.total_tiles = (b_rows * G + kCascadeBM - 1) / kCascadeBM;
+    for (int t = 0; t < bplan.total_tiles; ++t) bplan.tiles[t] = {0, (uint16_t) t};
+    cudaMemcpy(plan_d, &bplan, sizeof(CascadePlan), cudaMemcpyHostToDevice);
+    basalt::kernels::WindowSegs* bwsegs_d = nullptr;
+    SegKv* bsegkv_d = nullptr;
+    cudaMalloc(&bwsegs_d, sizeof(bwsegs));
+    cudaMemcpy(bwsegs_d, &bwsegs, sizeof(bwsegs), cudaMemcpyHostToDevice);
+    std::vector<SegKv> bsegkv_h(b_segs, SegKv{bv_kv, nullptr, b_P, 0, 0});
+    cudaMalloc(&bsegkv_d, (size_t) b_segs * sizeof(SegKv));
+    cudaMemcpy(bsegkv_d, bsegkv_h.data(), (size_t) b_segs * sizeof(SegKv), cudaMemcpyHostToDevice);
+
+    CascadeAttn bca{};
+    bca.base.q = bq;
+    bca.base.pos = bbpos;
+    bca.base.k_norm = dkn;
+    bca.base.rope = {dlo, dhi};
+    bca.base.sh = sh;
+    bca.base.kv_type = KvType::F8;
+    bca.base.kv.at_d = bwsegs_d;
+    bca.base.kv.c_d = bsegkv_d;
+    bca.base.max_keys = b_P;
+    bca.base.scratch = bscr;
+    bca.base.out = bout;
+    bca.plan_d = plan_d;
+    bca.total_tiles = bplan.total_tiles;
+    bca.prefix_splits = (188 * 3) / std::max(1, bplan.total_tiles * sh.n_kv);   // full 3 waves on 188 SMs!
+    bca.tail_splits = 1;
+    bca.n_segs = b_segs;
+    bca.max_seg_rows = 5;
+    bca.has_independent = false;
+    bca.k_i8[0] = bk_i8;
+    bca.v_t_fp8[0] = bv_t_fp8;
+
+    for (int i = 0; i < 5; ++i) attn_decode_cascade(bca, b_rows, nullptr);
+    cudaDeviceSynchronize();
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 20; ++i) attn_decode_cascade(bca, b_rows, nullptr);
+    cudaDeviceSynchronize();
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20.0;
+    const double flops = 4.0 * b_rows * nq * b_P * hd;
+    std::printf("bench CASCADE INT8-BM80 full layer (320 rows = 64c x 5, 120K ctx): %.2f ms (%.1f TFLOPS) -> 5 layers = %.2f ms\n",
+                us / 1000.0, flops / (us * 1e6), 5.0 * us / 1000.0);
+
+    for (void* p : {(void*) dqn, (void*) dkn, (void*) dlo, (void*) dhi, (void*) kv_shared, (void*) dqp_in, (void*) dkp_in,
+                    (void*) dqp_out, (void*) dppos, (void*) k_i8, (void*) v_t_fp8, (void*) dqb, (void*) dqb_prep, (void*) out_ref,
+                    (void*) out_cas, (void*) scr, (void*) dbpos, (void*) plan_d, (void*) bk_i8,
+                    (void*) bv_t_fp8, (void*) bv_kv, (void*) bq, (void*) bscr, (void*) bout,
+                    (void*) bbpos, (void*) bwsegs_d, (void*) bsegkv_d})
+        cudaFree(p);
+    for (uint8_t* p : seg_kv) cudaFree(p);
+}
+
+void cascade_g16_check(std::mt19937& rng) {
+    // 12B full-attention shape: n_head=16, n_kv=1 (G=16), hd=512, rot=64, k_eq_v=true
+    // Exercises kG16=true seg_tail for kP=1,2,3 (varying seg_rows=1..5 -> max_seg_chunks=1..2) + long tail (3500 keys)!
+    const LayerShape sh{16, 1, 512, 64, 0, true};
+    const int hd = sh.hd, nq = sh.n_head, nk = sh.n_kv, G = nq / nk;
+    const int qd = nq * hd, kd = nk * hd;
+    const int prefix = 4096, tail = 3500, P = prefix + tail;
+    const int seg_lens[8] = {1, 2, 3, 4, 5, 5, 2, 4};   // 6 shared + 2 independent, total 26 rows, max_seg_rows=5
+    const int n_seg = 8;
+    int total_rows = 0;
+    for (int s = 0; s < n_seg; ++s) total_rows += seg_lens[s];
+
+    std::vector<float> qn = randv(hd, rng, 0.3f), kn = randv(hd, rng, 0.3f);
+    for (float& x : qn) x += 1.f;
+    for (float& x : kn) x += 1.f;
+    std::vector<float> lo(rope_lo_floats(hd)), hi(rope_hi_floats(hd, 16384));
+    rope_tables(hd, sh.rot, 1e6, 16384, lo.data(), hi.data());
+    float *dqn = dev(qn), *dkn = dev(kn), *dlo = dev(lo), *dhi = dev(hi);
+
+    uint8_t* kv_shared = nullptr;
+    cudaMalloc(&kv_shared, (size_t) P * kd);
+    std::vector<float> q_pref = randv((size_t) prefix * qd, rng, 1.5f);
+    std::vector<float> k_pref = randv((size_t) prefix * kd, rng, 1.5f);
+    float *dqp_in = dev(q_pref), *dkp_in = dev(k_pref), *dqp_out = nullptr;
+    cudaMalloc(&dqp_out, (size_t) prefix * qd * 4);
+    std::vector<int32_t> ppos(prefix);
+    for (int i = 0; i < prefix; ++i) ppos[i] = i;
+    int32_t* dppos = dev(ppos);
+    {
+        Prep pr;
+        pr.q = dqp_in, pr.k = dkp_in, pr.ldq = qd, pr.ldk = kd, pr.pos = dppos;
+        pr.q_norm = dqn, pr.k_norm = dkn, pr.rope = {dlo, dhi}, pr.sh = sh, pr.kv_type = KvType::F8;
+        pr.q_out = dqp_out;
+        pr.kv.c[0] = {kv_shared, nullptr, P, 0, 0};
+        attn_prep(pr, prefix, nullptr);
+    }
+    uint8_t *k_i8 = nullptr, *v_t_fp8 = nullptr;
+    cudaMalloc(&k_i8, cascade_k_bytes(prefix, nk));
+    cudaMalloc(&v_t_fp8, (size_t) prefix * nk * hd);
+    derive_prefix_kv_cascade({kv_shared, nullptr, P, 0, 0}, dkn, {dlo, dhi}, sh, KvType::F8, prefix, k_i8, v_t_fp8, nullptr);
+
+    std::vector<uint8_t*> seg_kv(n_seg, nullptr);
+    for (int s = 0; s < n_seg; ++s) {
+        cudaMalloc(&seg_kv[s], (size_t) P * kd);
+        cudaMemcpy(seg_kv[s], kv_shared, (size_t) prefix * kd, cudaMemcpyDeviceToDevice);
+        std::vector<float> qt = randv((size_t) tail * qd, rng, 1.5f);
+        std::vector<float> kt = randv((size_t) tail * kd, rng, 1.5f);
+        float *dqt = dev(qt), *dkt = dev(kt);
+        std::vector<int32_t> tpos(tail);
+        for (int i = 0; i < tail; ++i) tpos[i] = prefix + i;
+        int32_t* dtpos = dev(tpos);
+        Prep pr;
+        pr.q = dqt, pr.k = dkt, pr.ldq = qd, pr.ldk = kd, pr.pos = dtpos;
+        pr.q_norm = dqn, pr.k_norm = dkn, pr.rope = {dlo, dhi}, pr.sh = sh, pr.kv_type = KvType::F8;
+        pr.q_out = dqp_out;
+        pr.kv.c[0] = {seg_kv[s], nullptr, P, 0, 0};
+        attn_prep(pr, tail, nullptr);
+        cudaFree(dqt);
+        cudaFree(dkt);
+        cudaFree(dtpos);
+    }
+
+    std::vector<float> qb = randv((size_t) total_rows * qd, rng, 1.5f);
+    std::vector<int32_t> bpos(total_rows);
+    basalt::kernels::WindowSegs wsegs{};
+    wsegs.n = n_seg;
+    int cur = 0;
+    for (int s = 0; s < n_seg; ++s) {
+        wsegs.row0[s] = cur;
+        for (int r = 0; r < seg_lens[s]; ++r) bpos[cur + r] = P - seg_lens[s] + r;
+        cur += seg_lens[s];
+    }
+    wsegs.row0[n_seg] = total_rows;
+    float *dqb = dev(qb), *dqb_prep = nullptr, *out_ref = nullptr, *out_cas = nullptr, *scr = nullptr;
+    int32_t* dbpos = dev(bpos);
+    cudaMalloc(&dqb_prep, (size_t) total_rows * qd * 4);
+    cudaMalloc(&out_ref, (size_t) total_rows * qd * 4);
+    cudaMalloc(&out_cas, (size_t) total_rows * qd * 4);
+    cudaMalloc(&scr, attn_scratch_floats(total_rows, nq, hd) * 4);
+    {
+        Prep pr;
+        pr.q = dqb, pr.ldq = qd, pr.pos = dbpos, pr.q_norm = dqn, pr.rope = {dlo, dhi}, pr.sh = sh, pr.kv_type = KvType::F8;
+        pr.q_out = dqb_prep, pr.q_only = true;
+        pr.kv.c[0] = {seg_kv[0], nullptr, P, 0, 0};
+        attn_prep(pr, total_rows, nullptr);
+    }
+
+    Attn a;
+    a.q = dqb_prep, a.pos = dbpos, a.k_norm = dkn, a.rope = {dlo, dhi}, a.sh = sh, a.kv_type = KvType::F8;
+    a.max_keys = P, a.scratch = scr, a.out = out_ref;
+    a.kv.at = wsegs;
+    for (int s = 0; s < n_seg; ++s) a.kv.c[s] = {seg_kv[s], nullptr, P, 0, 0};
+    attn_decode(a, total_rows, nullptr);
+
+    // Put independent segments FIRST (s=0,1) and shared Cascade segments AFTER (s=2..7) to catch any scratch aliasing!
+    CascadePlan plan{};
+    plan.n_groups = 1;
+    plan.has_independent = 1;
+    const int indep_rows = wsegs.row0[2];
+    const int grp_rows = total_rows - indep_rows;
+    plan.groups[0] = {0, grp_rows, prefix, 2};
+    int cur_g = 0;
+    for (int s = 2; s < n_seg; ++s) {
+        plan.seg_prefix_keys[s] = prefix;
+        for (int r = wsegs.row0[s]; r < wsegs.row0[s + 1]; ++r) plan.row_ids[cur_g++] = (int16_t) r;
+    }
+    plan.total_tiles = (grp_rows * G + kCascadeBM - 1) / kCascadeBM;
+    for (int t = 0; t < plan.total_tiles; ++t) plan.tiles[t] = {0, (uint16_t) t};
+    CascadePlan* plan_d = nullptr;
+    cudaMalloc(&plan_d, sizeof(CascadePlan));
+    cudaMemcpy(plan_d, &plan, sizeof(CascadePlan), cudaMemcpyHostToDevice);
+
+    // Poison scratch with NaN before Cascade to guarantee every row/chunk is written cleanly!
+    cudaMemset(scr, 0x7f, attn_scratch_floats(total_rows, nq, hd) * 4);
+    CascadeAttn ca{};
+    ca.base = a;
+    ca.base.out = out_cas;
+    ca.plan_d = plan_d;
+    ca.total_tiles = plan.total_tiles;
+    ca.prefix_splits = 16;
+    ca.tail_splits = 8;
+    ca.n_segs = n_seg;
+    ca.max_seg_rows = 5;
+    ca.has_independent = true;
+    ca.k_i8[0] = k_i8;
+    ca.v_t_fp8[0] = v_t_fp8;
+    attn_decode_cascade(ca, total_rows, nullptr);
+    cudaDeviceSynchronize();
+
+    std::vector<float> href = host(out_ref, (size_t) total_rows * qd), hcas = host(out_cas, (size_t) total_rows * qd);
+    double max_err = 0.0, max_indep_err = 0.0, rms_num = 0.0, rms_den = 0.0;
+    int non_finite = 0;
+    for (int r = 0; r < total_rows; ++r) {
+        for (int i = 0; i < qd; ++i) {
+            const float cv = hcas[(size_t) r * qd + i];
+            if (!std::isfinite(cv)) ++non_finite;
+            const double d = std::fabs((double) href[(size_t) r * qd + i] - (double) cv);
+            if (r >= indep_rows) {
+                max_err = std::max(max_err, d);
+                rms_num += d * d;
+                rms_den += (double) href[(size_t) r * qd + i] * href[(size_t) r * qd + i];
+            } else {
+                max_indep_err = std::max(max_indep_err, d);
+            }
+        }
+    }
+    const double rel_rms = std::sqrt(rms_num / std::max(rms_den, 1e-12));
+    expect(non_finite == 0 && rel_rms < 0.06 && max_indep_err == 0.0,
+           "cascade G=16 (12B full layer, 4K prefix + 3.5K tail, mixed 1..5 rows/seg + indep) vs attn_decode", rel_rms);
+    std::printf("  cascade G=16 detail: non_finite=%d shared rel_rms=%.5f max_abs=%.5f indep max_abs=%.6f\n",
+                non_finite, rel_rms, max_err, max_indep_err);
+
+    for (void* p : {(void*) dqn, (void*) dkn, (void*) dlo, (void*) dhi, (void*) kv_shared, (void*) dqp_in, (void*) dkp_in,
+                    (void*) dqp_out, (void*) dppos, (void*) k_i8, (void*) v_t_fp8, (void*) dqb, (void*) dqb_prep,
+                    (void*) out_ref, (void*) out_cas, (void*) scr, (void*) dbpos, (void*) plan_d})
+        cudaFree(p);
+    for (uint8_t* p : seg_kv) cudaFree(p);
+}
+
+void swa_check_and_bench(std::mt19937& rng) {
+    const LayerShape sh{16, 8, 256, 128, 1024, false};
+    const int nq = sh.n_head, nk = sh.n_kv, hd = sh.hd, qd = nq * hd, kd = nk * hd;
+    const int n_segs = 64, seg_rows = 5, rows = n_segs * seg_rows;
+    const int cap = sh.window + 2048;   // 3072 ring capacity
+    const size_t ring_bytes = (size_t) cap * kd;
+    // Allocate 2 distinct random FP8 rings (each segment aliases one of them for parity; distinct offsets for bench)
+    std::vector<uint8_t> k_h(ring_bytes), v_h(ring_bytes);
+    for (size_t i = 0; i < ring_bytes; ++i) {
+        const float fk = std::normal_distribution<float>(0.f, 0.35f)(rng);
+        const float fv = std::normal_distribution<float>(0.f, 0.35f)(rng);
+        k_h[i] = (uint8_t) __nv_cvt_float_to_fp8(fk, __NV_SATFINITE, __NV_E4M3);
+        v_h[i] = (uint8_t) __nv_cvt_float_to_fp8(fv, __NV_SATFINITE, __NV_E4M3);
+    }
+    uint8_t *dk = nullptr, *dv = nullptr;
+    cudaMalloc(&dk, ring_bytes);
+    cudaMalloc(&dv, ring_bytes);
+    cudaMemcpy(dk, k_h.data(), ring_bytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(dv, v_h.data(), ring_bytes, cudaMemcpyHostToDevice);
+    auto q_h = randv((size_t) rows * qd, rng, 0.3f);
+    float *dq = dev(q_h), *out_ref = nullptr, *out_swa = nullptr, *scr = nullptr;
+    cudaMalloc(&out_ref, (size_t) rows * qd * 4);
+    cudaMalloc(&out_swa, (size_t) rows * qd * 4);
+    cudaMalloc(&scr, attn_scratch_floats(rows, nq, hd) * 4);
+    std::vector<int32_t> pos_h(rows);
+    basalt::kernels::WindowSegs wsegs{};
+    wsegs.n = n_segs;
+    std::vector<SegKv> skv_h(n_segs);
+    for (int s = 0; s < n_segs; ++s) {
+        wsegs.row0[s] = s * seg_rows;
+        const int base_pos = (s == 0) ? 15 : (1500 + s * 73);   // test short non-wrapped AND long wrapped rings!
+        for (int r = 0; r < seg_rows; ++r) pos_h[s * seg_rows + r] = base_pos + r;
+        skv_h[s] = SegKv{dk, dv, cap, 0, 0};
+    }
+    wsegs.row0[n_segs] = rows;
+    int32_t* dpos = dev(pos_h);
+    basalt::kernels::WindowSegs* wsegs_d = nullptr;
+    SegKv* skv_d = nullptr;
+    cudaMalloc(&wsegs_d, sizeof(wsegs));
+    cudaMemcpy(wsegs_d, &wsegs, sizeof(wsegs), cudaMemcpyHostToDevice);
+    cudaMalloc(&skv_d, (size_t) n_segs * sizeof(SegKv));
+    cudaMemcpy(skv_d, skv_h.data(), (size_t) n_segs * sizeof(SegKv), cudaMemcpyHostToDevice);
+
+    Attn a{};
+    a.q = dq;
+    a.pos = dpos;
+    a.sh = sh;
+    a.kv_type = KvType::F8;
+    a.kv.at_d = wsegs_d;
+    a.kv.c_d = skv_d;
+    a.max_keys = sh.window;
+    a.scratch = scr;
+    a.out = out_ref;
+    attn_decode(a, rows, nullptr);
+    a.out = out_swa;
+    attn_decode_swa(a, rows, n_segs, seg_rows, nullptr);
+    cudaDeviceSynchronize();
+    auto ref_h = host(out_ref, (size_t) rows * qd);
+    auto swa_h = host(out_swa, (size_t) rows * qd);
+    double max_abs = 0, ss_err = 0, ss_ref = 0;
+    for (size_t i = 0; i < ref_h.size(); ++i) {
+        const double d = std::fabs((double) ref_h[i] - (double) swa_h[i]);
+        max_abs = std::max(max_abs, d);
+        ss_err += d * d;
+        ss_ref += (double) ref_h[i] * (double) ref_h[i];
+    }
+    const double rel_rms = std::sqrt(ss_err / std::max(ss_ref, 1e-12));
+    expect(rel_rms < 5e-3 && max_abs < 3e-2, "attn_decode_swa F8 (64c x 5 = 320 rows, wrapped + short) vs attn_decode", rel_rms);
+    std::printf("  swa detail: rel_rms=%.5f max_abs=%.5f\n", rel_rms, max_abs);
+
+    // Benchmark with 64 DISTINCT SWA rings (realistic HBM traffic: 64 x 4 MiB = 256 MiB per layer)
+    uint8_t* distinct_kv = nullptr;
+    const size_t one_ring = (size_t) sh.window * kd;
+    cudaMalloc(&distinct_kv, (size_t) n_segs * 2 * one_ring);
+    cudaMemset(distinct_kv, 0x38, (size_t) n_segs * 2 * one_ring);
+    for (int s = 0; s < n_segs; ++s) {
+        uint8_t* base = distinct_kv + (size_t) s * 2 * one_ring;
+        skv_h[s] = SegKv{base, base + one_ring, sh.window, 0, 0};
+    }
+    cudaMemcpy(skv_d, skv_h.data(), (size_t) n_segs * sizeof(SegKv), cudaMemcpyHostToDevice);
+    for (int i = 0; i < 5; ++i) attn_decode_swa(a, rows, n_segs, seg_rows, nullptr);
+    cudaDeviceSynchronize();
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 40; ++i) attn_decode_swa(a, rows, n_segs, seg_rows, nullptr);
+    cudaDeviceSynchronize();
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 40.0;
+    const double gb = (double) n_segs * 2.0 * (double) one_ring / 1e9;
+    std::printf("bench SWA F8 (320 rows = 64c x 5, 1024 window, 64 rings): %.3f ms (%.0f GB/s) -> 25 layers = %.2f ms\n",
+                us / 1000.0, gb / (us * 1e-6), 25.0 * us / 1000.0);
+
+    // Verify & benchmark Shared-Prefix SWA Cascade (64c x 5 = 320 rows, 850 shared prefix keys + 174 unique tail keys)
+    CascadePlan splan{};
+    splan.n_groups = 1;
+    const int sprefix = 119840;
+    splan.groups[0] = {0, rows, sprefix, 0};
+    for (int r = 0; r < rows; ++r) splan.row_ids[r] = (int16_t) r;
+    for (int s = 0; s < n_segs; ++s) {
+        splan.seg_prefix_keys[s] = sprefix;
+        for (int r = 0; r < seg_rows; ++r) pos_h[s * seg_rows + r] = sprefix + 160 + (s & 15) + r;
+        skv_h[s] = SegKv{dk, dv, cap, 0, 0};
+    }
+    cudaMemcpy(dpos, pos_h.data(), pos_h.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(skv_d, skv_h.data(), (size_t) n_segs * sizeof(SegKv), cudaMemcpyHostToDevice);
+    CascadePlan* splan_d = nullptr;
+    cudaMalloc(&splan_d, sizeof(CascadePlan));
+    cudaMemcpy(splan_d, &splan, sizeof(CascadePlan), cudaMemcpyHostToDevice);
+    const int swa_tiles = (rows * (nq / nk) + 15) / 16;
+    a.out = out_ref;
+    attn_decode_swa(a, rows, n_segs, seg_rows, nullptr);
+    a.out = out_swa;
+    attn_decode_swa_cascade(a, rows, n_segs, seg_rows, splan_d, swa_tiles, nullptr);
+    cudaDeviceSynchronize();
+    ref_h = host(out_ref, (size_t) rows * qd);
+    swa_h = host(out_swa, (size_t) rows * qd);
+    double sc_max = 0, sc_err = 0, sc_ref = 0;
+    for (size_t i = 0; i < ref_h.size(); ++i) {
+        const double d = std::fabs((double) ref_h[i] - (double) swa_h[i]);
+        sc_max = std::max(sc_max, d);
+        sc_err += d * d;
+        sc_ref += (double) ref_h[i] * (double) ref_h[i];
+    }
+    const double sc_rms = std::sqrt(sc_err / std::max(sc_ref, 1e-12));
+    expect(sc_rms < 5e-3 && sc_max < 3e-2, "attn_decode_swa_cascade F8 (64c x 5, 850 shared + 174 tail) vs attn_decode_swa", sc_rms);
+    std::printf("  swa cascade detail: rel_rms=%.5f max_abs=%.5f\n", sc_rms, sc_max);
+
+    for (int s = 0; s < n_segs; ++s) {
+        uint8_t* base = distinct_kv + (size_t) s * 2 * one_ring;
+        skv_h[s] = SegKv{base, base + one_ring, sh.window, 0, 0};
+    }
+    cudaMemcpy(skv_d, skv_h.data(), (size_t) n_segs * sizeof(SegKv), cudaMemcpyHostToDevice);
+    for (int i = 0; i < 5; ++i) attn_decode_swa_cascade(a, rows, n_segs, seg_rows, splan_d, swa_tiles, nullptr);
+    cudaDeviceSynchronize();
+    const auto t1 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 40; ++i) attn_decode_swa_cascade(a, rows, n_segs, seg_rows, splan_d, swa_tiles, nullptr);
+    cudaDeviceSynchronize();
+    const double us_sc = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count() / 40.0;
+    std::printf("bench SWA CASCADE F8 (320 rows = 64c x 5, 850 shared + 174 tail): %.3f ms -> 25 layers = %.2f ms\n",
+                us_sc / 1000.0, 25.0 * us_sc / 1000.0);
+
+    for (void* p : {(void*) dk, (void*) dv, (void*) dq, (void*) out_ref, (void*) out_swa, (void*) scr,
+                    (void*) dpos, (void*) wsegs_d, (void*) skv_d, (void*) distinct_kv, (void*) splan_d})
+        cudaFree(p);
+}
+
 // An MXFP8 expert layer at the model's geometry (hidden 2816, expert width 704, the down rows padded with zero columns to
 // 768, the per-expert scale folded into the weights): the decode product (grouped experts on q8_1 rows) and the prompt
 // product (the block-scaled tensor cores, E4M3 rows) against the plain reference (the weights' values, the rows unrounded,
@@ -717,6 +1249,9 @@ int main() {
     bench(rng);
     prompt_bench("window layer (16x256, 8 kv, window 1024) 2048 rows after 8192", {16, 8, 256, 128, 1024, false}, 8192, 2048, rng);
     prompt_bench("full layer (16x512, 2 kv, one cache) 2048 rows after 8192", {16, 2, 512, 64, 0, true}, 8192, 2048, rng);
+    cascade_check_and_bench(rng);
+    cascade_g16_check(rng);
+    swa_check_and_bench(rng);
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

@@ -14,25 +14,47 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.beside) on.emplace(m_.device());
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "gemma4: the prompt runs past the context"};
+    std::string err;
+    if (!ensure_writable_from(r.pos, err)) return {model::Status::Error, "gemma4: " + err};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
-    std::string err;
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
+    // Check if this session shares a pinned VRAM root with pre-derived Cascade KV tables for fast post-prefix tail prefill.
+    PromptCascade pc;
+    bool have_cascade = false;
+    if (shared_prefix_id_ != 0 && shared_prefix_len_ >= 256 && r.pos >= shared_prefix_len_ && m_.kv_type() == KvType::F8) {
+        const std::lock_guard<std::mutex> lk(m_.vram_prefix_mu());
+        for (const auto& ent : m_.vram_prefixes()) {
+            if (ent.prefix_id == shared_prefix_id_ && !ent.cascade_kv.empty()) {
+                pc.prefix_keys = std::min(shared_prefix_len_, ent.cascade_kv[0].n_keys) & ~(int64_t) 31;
+                pc.k_i8.assign((size_t) g_.n_layers, nullptr);
+                pc.v_t_fp8.assign((size_t) g_.n_layers, nullptr);
+                for (const auto& fc : ent.cascade_kv) {
+                    if (fc.layer >= 0 && fc.layer < g_.n_layers) {
+                        pc.k_i8[(size_t) fc.layer] = fc.k_i8;
+                        pc.v_t_fp8[(size_t) fc.layer] = fc.v_t_fp8;
+                    }
+                }
+                have_cascade = pc.prefix_keys >= 256;
+                break;
+            }
+        }
+    }
     int windows = 0;
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
-        if (n > kRows) {   // the prompt path
+        if (n > kRows || (have_cascade && n <= kBatchRows)) {   // the prompt path (or Cascade post-prefix tail, even beside)
             if (!sh_->prompt.begin(ps, err)) return {model::Status::Error, "gemma4: " + err};
             struct End {
                 PromptPath& p;
                 ~End() { p.end(); }
             } end{sh_->prompt};
             try {
-                sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
+                sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, have_cascade ? &pc : nullptr);
             } catch (const std::exception& e) {
                 return {model::Status::Error, std::string("gemma4: the prompt: ") + e.what()};
             }
@@ -84,6 +106,8 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1 || n_rows > kChunk) return {model::Status::Error, "gemma4: a picture of more rows than a prompt chunk"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "gemma4: the prompt runs past the context"};
+    std::string uerr;
+    if (!ensure_writable_from(pos, uerr)) return {model::Status::Error, "gemma4: " + uerr};
     if (model::Result b = kv_back(pos + n_rows); !b.ok()) return b;
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in

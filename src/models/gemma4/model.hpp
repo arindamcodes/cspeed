@@ -13,8 +13,10 @@
 #include "models/gemma4/pack.hpp"
 #include "models/gemma4/vision_encoder.hpp"   // [vision]
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -138,6 +140,44 @@ public:
     /// The full layers' bytes of one position.
     uint64_t position_bytes() const;
 
+    // ---- VRAM-resident VMM Root Prefix Cache (shared across all sessions of this model) ----
+    struct FullLayerCascade {
+        int layer = -1;
+        uint8_t* k_i8 = nullptr;
+        uint8_t* v_t_fp8 = nullptr;
+        int64_t n_keys = 0;
+        size_t bytes = 0;
+    };
+    struct VramPrefixEntry {
+        std::vector<int32_t> ids;
+        int64_t positions = 0;
+        std::vector<core::ElasticArray::PinnedExtent> pinned_full;
+        uint64_t pinned_bytes = 0;
+        void* tail_dev = nullptr;
+        size_t tail_bytes = 0;
+        void* ring_dev = nullptr;
+        size_t ring_bytes = 0;
+        int64_t ring_window = 0;
+        std::vector<FullLayerCascade> cascade_kv;
+        uint64_t prefix_id = 0;
+        uint64_t vram_bytes = 0;
+        uint64_t last_used = 0;
+        VramPrefixEntry() = default;
+        VramPrefixEntry(VramPrefixEntry&& o) noexcept;
+        VramPrefixEntry& operator=(VramPrefixEntry&& o) noexcept;
+        VramPrefixEntry(const VramPrefixEntry&) = delete;
+        VramPrefixEntry& operator=(const VramPrefixEntry&) = delete;
+        ~VramPrefixEntry();
+        void release();
+    };
+    static constexpr size_t kVramPrefixMaxEntries = 24;
+    static constexpr uint64_t kVramPrefixMaxBytes = 16ull << 30;
+    std::mutex& vram_prefix_mu() { return vram_prefix_mu_; }
+    std::vector<VramPrefixEntry>& vram_prefixes() { return vram_prefixes_; }
+    uint64_t& vram_prefix_bytes() { return vram_prefix_bytes_; }
+    uint64_t& vram_prefix_clock() { return vram_prefix_clock_; }
+    uint64_t next_prefix_id() { return next_prefix_id_.fetch_add(1, std::memory_order_relaxed); }
+
 private:
     bool mxfp8_experts_ = false;
     // [vision] the image encoder's lender: the prompt path's buffers go back to the driver while pictures are read
@@ -186,6 +226,11 @@ private:
     std::weak_ptr<void> shared_;
     std::unique_ptr<DrafterWeights> drafter_;
     mutable ImageEncoder vis_;   // [vision]
+    std::mutex vram_prefix_mu_;
+    std::vector<VramPrefixEntry> vram_prefixes_;
+    uint64_t vram_prefix_bytes_ = 0;
+    uint64_t vram_prefix_clock_ = 0;
+    std::atomic<uint64_t> next_prefix_id_{1};
 };
 
 /// A session over `model`; null with `err` set.

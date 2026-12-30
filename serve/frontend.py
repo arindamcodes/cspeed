@@ -694,6 +694,8 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
         rc = m.get("reasoning_content")
+        if rc is None and isinstance(m.get("reasoning"), str):
+            rc = m.get("reasoning")
         if rc is not None:
             if not isinstance(rc, str):
                 raise ValueError("reasoning_content must be a string")
@@ -733,17 +735,21 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         raise ValueError("chat_template_kwargs must be an object")
     kwargs = {**llama_budget(req.get("reasoning_budget")),
               **effort_kwargs(req.get("reasoning_effort") or reasoning.get("effort"))}
-    if reasoning.get("enabled") is False:                 # the generic off switch; true is the route's default
+    if reasoning.get("enabled") is False:                 # the generic off switch
         kwargs["enable_thinking"] = False
-    if req.get("enable_thinking") is False:               # the top-level switch (vLLM, DashScope); true is the default
+    elif reasoning.get("enabled") is True and "enable_thinking" not in kwargs and "reasoning_effort" not in kwargs:
+        kwargs["enable_thinking"] = True
+    if req.get("enable_thinking") is False:               # the top-level switch (vLLM, DashScope)
         kwargs["enable_thinking"] = False
+    elif req.get("enable_thinking") is True and "enable_thinking" not in kwargs and "reasoning_effort" not in kwargs:
+        kwargs["enable_thinking"] = True
     if "reasoning_effort" in template_kw:
         kwargs.update(effort_kwargs(template_kw["reasoning_effort"]))
     # chat_template_kwargs.thinking is Qwen4's own name for enable_thinking and wins over it
-    if "enable_thinking" in template_kw and "thinking" not in template_kw and not template_kw["enable_thinking"]:
-        kwargs["enable_thinking"] = False
-    elif "thinking" in template_kw and not template_kw["thinking"]:
-        kwargs["enable_thinking"] = False
+    if "enable_thinking" in template_kw and "thinking" not in template_kw:
+        kwargs["enable_thinking"] = bool(template_kw["enable_thinking"])
+    elif "thinking" in template_kw:
+        kwargs["enable_thinking"] = bool(template_kw["thinking"])
     if kwargs.get("enable_thinking") is False:
         kwargs = {"enable_thinking": False}
     kwargs.update(preserve_kwargs(template_kw.get("preserve_reasoning")))

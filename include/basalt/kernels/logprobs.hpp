@@ -35,4 +35,9 @@ inline size_t row_logprobs_scratch_floats(int n_rows, int n_vocab) {
 void row_logprobs(const float* logits, int n_rows, int n_vocab, const int32_t* picks, int top, float* out, float* scratch,
                   void* stream);
 
+/// Fused single-pass greedy argmax + pick log probability (replaces sample_tokens(greedy) + row_logprobs(top=0),
+/// halving HBM traffic over logits and using float4 coalesced loads).
+void greedy_logprobs(const float* logits, int n_rows, int n_vocab, int32_t* picks_out, float* out, float* scratch,
+                     void* stream);
+
 }  // namespace basalt::kernels

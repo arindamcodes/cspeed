@@ -328,38 +328,42 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
         }
 }
 
-// 256 weight rows x 128 tokens (2 tiles), 2 activation terms, 2 pipeline stages (76 KiB smem): halves activation
+// 256 weight rows x 128 tokens (2 tiles), TM activation terms (1 or 2), 2 pipeline stages: halves activation
 // loads across N-blocks and doubles MMA density per stage (8 warps, each 64 tokens x 64 rows = 4x8 MMA tiles).
 constexpr int kRows256 = 256;
 constexpr int kBRowStride256 = 112;   // a k-tile's 72 bytes from any 4-byte offset in whole 16-byte chunks; 28 words: no bank conflicts
 constexpr int kBStage256 = kRows256 * kBRowStride256;                // 28672
-constexpr int kSmem256 = 2 * (2 * kBlockTiles * kAStage + kBStage256); // 94208
+template <int TM> constexpr int smem_bytes256() { return 2 * (TM * kBlockTiles * kAStage + kBStage256); }
 
 template <bool SWIGLU> __device__ __forceinline__ int64_t b_row256(int rb, int sr, int half) {
     if (!SWIGLU) return (int64_t) rb * kRows256 + sr;
-    return sr < 128 ? (int64_t) rb * 128 + sr : (int64_t) half + rb * 128 + (sr - 128);
+    const int64_t r = min((int64_t) rb * 128 + (sr < 128 ? sr : sr - 128), (int64_t) half - 1);
+    return sr < 128 ? r : (int64_t) half + r;
 }
 template <bool SWIGLU> __device__ __forceinline__ int b_tile_row256(int warp_n, int r) {
     if (!SWIGLU) return warp_n * 64 + r * 8;
     return r < 4 ? warp_n * 32 + r * 8 : 128 + warp_n * 32 + (r - 4) * 8;
 }
 
-template <bool GATHER, bool SWIGLU>
+template <bool GATHER, bool SWIGLU, int TM = 2>
 __device__ __forceinline__ void load_stage256(int stage, int kt, uint8_t* smem, const uint8_t* a_src, size_t tile_stride,
-                                              int ntiles, const uint8_t* const* a_code, const int* a_dst,
+                                              int ntiles, int rem_rows, const uint8_t* const* a_code, const int* a_dst,
                                               const uint8_t* a_scale, int s_dst, const uint8_t* w_src, size_t row_bytes,
                                               int rb, int half) {
-    uint8_t* as0 = smem + stage * 2 * kBlockTiles * kAStage;
-    uint8_t* bs = smem + 2 * 2 * kBlockTiles * kAStage + stage * kBStage256;
+    uint8_t* as0 = smem + stage * TM * kBlockTiles * kAStage;
+    uint8_t* bs = smem + 2 * TM * kBlockTiles * kAStage + stage * kBStage256;
 #pragma unroll
-    for (int u = 0; u < 2; ++u) {
+    for (int u = 0; u < TM; ++u) {
         uint8_t* as = as0 + u * kBlockTiles * kAStage;
-        const int ka = 2 * kt + u;
+        const int ka = TM * kt + u;
         if (GATHER) {
 #pragma unroll
-            for (int i = 0; i < kBlockTiles * kTileTokens * 4 / kThreads; ++i)
-                if (i < ntiles) cp_async16(as + a_dst[i], a_code[i] + (size_t) ka * 64);
-            if ((int) threadIdx.x < ntiles * kTileTokens) cp_async8(as + s_dst, a_scale + (size_t) ka * 8);
+            for (int i = 0; i < kBlockTiles * kTileTokens * 4 / kThreads; ++i) {
+                const int r = ((int) threadIdx.x + i * kThreads) >> 2;
+                if (i < ntiles && r < rem_rows) cp_async16(as + a_dst[i], a_code[i] + (size_t) ka * 64);
+            }
+            if ((int) threadIdx.x < rem_rows && (int) threadIdx.x < ntiles * kTileTokens)
+                cp_async8(as + s_dst, a_scale + (size_t) ka * 8);
         } else {
             for (int i = threadIdx.x; i < ntiles * (kAStage / 16); i += kThreads) {
                 const int t = i / (kAStage / 16), c = i % (kAStage / 16);
@@ -371,14 +375,18 @@ __device__ __forceinline__ void load_stage256(int stage, int kt, uint8_t* smem, 
 #pragma unroll
     for (int p = 0; p < kRows256 / (kThreads / 8); ++p) {
         const int row = p * (kThreads / 8) + (int) (threadIdx.x >> 3), c = (int) (threadIdx.x & 7);
+        if constexpr (SWIGLU) {
+            if (rb * 128 + (row & 127) >= half) continue;
+        }
         const uintptr_t src = (uintptr_t) (w_src + (size_t) b_row256<SWIGLU>(rb, row, half) * row_bytes + (size_t) kt * kBRowBytes);
         const int shift = (int) (src & 15u);
         if (c < (shift + kBRowBytes + 15) / 16) cp_async16(bs + row * kBRowStride256 + 16 * c, (const void*) (src - shift + 16 * c));
     }
 }
 
-template <bool GATHER, bool SWIGLU>
+template <bool GATHER, bool SWIGLU, bool TWO = true>
 __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a) {
+    constexpr int TM = TWO ? 2 : 1;
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBlockTiles * kTileTokens];
     const int rb = blockIdx.x, y = blockIdx.y;
@@ -392,10 +400,11 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
     const int cnt = a.bounds[j + 1] - a.bounds[j];
     const int first = tp * kBlockTiles * kTileTokens;
     if (first >= cnt) return;
+    const int rem_rows = cnt - first;
     const int ntiles = first + kTileTokens < cnt ? 2 : 1;
     const int nkt = (a.w_cols + kKTile - 1) / kKTile;   // the last may be half
     const size_t row_bytes = (size_t) (a.w_cols / 64) * 36;
-    const size_t tile_stride = (size_t) 2 * nkt * kAStage;
+    const size_t tile_stride = (size_t) TM * nkt * kAStage;
     const uint8_t* blob = a.blobs ? (const uint8_t*) a.blobs[j] : a.base + (size_t) j * a.stride;
     const uint8_t* w_src = blob + a.w_off;
     const int64_t tile0 = GATHER ? 0 : a.tile_off[j] + kBlockTiles * tp;
@@ -412,12 +421,12 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
 #pragma unroll
         for (int i = 0; i < kBlockTiles * kTileTokens * 4 / kThreads; ++i) {
             const int c = (int) threadIdx.x + i * kThreads, r = c >> 2, q = c & 3, rr = r % kTileTokens;
-            a_code[i] = a.a4 + (size_t) tok_s[r] * (size_t) (2 * a.w_cols / 2) + 16 * q;
+            a_code[i] = a.a4 + (size_t) tok_s[r] * (size_t) (TM * a.w_cols / 2) + 16 * q;
             a_dst[i] = (r / kTileTokens) * kAStage + rr * 64 + ((q ^ ((rr >> 1) & 3)) << 4);
         }
         if (threadIdx.x < kBlockTiles * kTileTokens) {
             const int r = threadIdx.x;
-            a_scale = a.a4s + (size_t) tok_s[r] * (size_t) (2 * a.w_cols / 16);
+            a_scale = a.a4s + (size_t) tok_s[r] * (size_t) (TM * a.w_cols / 16);
             s_dst = (r / kTileTokens) * kAStage + kACodeBytes + (r % kTileTokens) * 8;
         }
     }
@@ -437,14 +446,14 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
                                row_bytes) & 15u);
 
     float acc[4][8][4] = {};
-    load_stage256<GATHER, SWIGLU>(0, 0, smem, a_src, tile_stride, ntiles, a_code, a_dst, a_scale, s_dst, w_src, row_bytes, rb,
-                                  a.half);
+    load_stage256<GATHER, SWIGLU, TM>(0, 0, smem, a_src, tile_stride, ntiles, rem_rows, a_code, a_dst, a_scale, s_dst, w_src,
+                                      row_bytes, rb, a.half);
     cp_commit();
     for (int kt = 0; kt < nkt; ++kt) {
         const bool has_next = kt + 1 < nkt;
         if (has_next) {
-            load_stage256<GATHER, SWIGLU>((kt + 1) & 1, kt + 1, smem, a_src, tile_stride, ntiles, a_code, a_dst, a_scale, s_dst,
-                                          w_src, row_bytes, rb, a.half);
+            load_stage256<GATHER, SWIGLU, TM>((kt + 1) & 1, kt + 1, smem, a_src, tile_stride, ntiles, rem_rows, a_code, a_dst,
+                                              a_scale, s_dst, w_src, row_bytes, rb, a.half);
             cp_commit();
             cp_wait<1>();
         } else {
@@ -453,8 +462,8 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
         __syncthreads();
         if (live) {
             const int stage = kt & 1;
-            const uint8_t* as0 = smem + stage * 2 * kBlockTiles * kAStage + warp_m * kAStage;
-            const uint8_t* bs = smem + 2 * 2 * kBlockTiles * kAStage + stage * kBStage256;
+            const uint8_t* as0 = smem + stage * TM * kBlockTiles * kAStage + warp_m * kAStage;
+            const uint8_t* bs = smem + 2 * TM * kBlockTiles * kAStage + stage * kBStage256;
 #pragma unroll
             for (int s = 0; s < 2; ++s) {
                 if (s == 1 && kt == nkt - 1 && (a.w_cols & (kKTile - 1))) break;   // a half last k-tile
@@ -470,7 +479,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
                     sb[r] = v & ~__vcmpeq4(v, 0x7f7f7f7fu);
                 }
 #pragma unroll
-                for (int u = 0; u < 2; ++u) {
+                for (int u = 0; u < TM; ++u) {
                     const uint8_t* as = as0 + u * kBlockTiles * kAStage;
                     unsigned af[4][4], asc[4];
 #pragma unroll
@@ -509,6 +518,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
                 uint16_t* out = a.dst_f16 + (row0 + t) * a.ld_dst + rb * 128 + warp_n * 32 + 2 * tig;
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
+                    if (rb * 128 + warp_n * 32 + 8 * r + 2 * tig >= a.half) continue;
                     const __half2 h2 = __floats2half2_rn(
                         flat_gate(a, acc[mt][r][2 * h] * g, acc[mt][r + 4][2 * h] * g, tail, inv_cg, inv_cu),
                         flat_gate(a, acc[mt][r][2 * h + 1] * g, acc[mt][r + 4][2 * h + 1] * g, tail, inv_cg, inv_cu));
@@ -517,10 +527,12 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
             } else if (SWIGLU) {
                 float* out = a.dst + (row0 + t) * a.ld_dst + rb * 128 + warp_n * 32 + 2 * tig;
 #pragma unroll
-                for (int r = 0; r < 4; ++r)
+                for (int r = 0; r < 4; ++r) {
+                    if (rb * 128 + warp_n * 32 + 8 * r + 2 * tig >= a.half) continue;
                     *(float2*) (out + 8 * r) =
                         make_float2(flat_gate(a, acc[mt][r][2 * h] * g, acc[mt][r + 4][2 * h] * g, tail, inv_cg, inv_cu),
                                     flat_gate(a, acc[mt][r][2 * h + 1] * g, acc[mt][r + 4][2 * h + 1] * g, tail, inv_cg, inv_cu));
+                }
             } else if (a.dst_f16) {
                 const int64_t orow = a.dst_ids ? a.dst_ids[row0 + t] : row0 + t;
                 uint16_t* out = a.dst_f16 + orow * a.ld_dst + rb * kRows256 + warp_n * 64 + 2 * tig;

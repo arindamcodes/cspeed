@@ -322,6 +322,47 @@ class Parse(unittest.TestCase):
         self.agree(call("f", 'a:<|"|>naïve 日本語 😀<|"|>'),
                    [("args", '{"a":"naïve 日本語 😀"}'), ("call", "f", {"a": "naïve 日本語 😀"})])
 
+    def test_json_strings_and_whitespace_in_nested_arrays_and_objects(self):
+        # Hybrid Gemma4 + JSON strings (as produced by schema grammar or model drift) and whitespace
+        cases = [
+            (call("apparel_search", 'answer_type:<|"|>list<|"|>,queries:["packable rain jacket", "rain shell"]'),
+             "apparel_search", {"answer_type": "list", "queries": ["packable rain jacket", "rain shell"]}),
+            (call("recipe_search",
+                  'answer_type:<|"|>ideas<|"|>, avoid: [], requirements: [{"q": "cauliflower curry", "meal_type": "dinner"}]'),
+             "recipe_search", {"answer_type": "ideas", "avoid": [], "requirements": [{"q": "cauliflower curry", "meal_type": "dinner"}]}),
+            (call("f", ' "key_a" : "hello \\"world\\"\\nline2" , key_b : [ 1 , true , <|"|>raw<|"|> ] '),
+             "f", {"key_a": 'hello "world"\nline2', "key_b": [1, True, "raw"]}),
+        ]
+        for reply, name, want_args in cases:
+            for chunk in splits(reply):
+                events = parse(reply, chunk)
+                streamed = "".join(e.text for e in events if e.kind == "tool_args")
+                self.assertEqual(json.loads(streamed), want_args, (reply, chunk))
+                self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                                 [(name, want_args)], (reply, chunk))
+
+    def test_reasoning_implicitly_closed_by_tool_call(self):
+        reply = HEAD + "Need to search." + call("get_weather", 'city:<|"|>Paris<|"|>')
+        want = [("reasoning", "Need to search."), ("args", '{"city":"Paris"}'),
+                ("call", "get_weather", {"city": "Paris"})]
+        self.agree(reply, want, thinking=True)
+
+    def test_reasoning_enabled_true_overrides_default_none(self):
+        svc = service()
+        svc.reasoning_effort = "none"
+        for body, off in (
+            ({}, True),
+            ({"reasoning": {"enabled": False}}, True),
+            ({"reasoning": {"enabled": True}}, False),
+            ({"reasoning": {"enabled": True, "effort": "medium"}}, False),
+            ({"reasoning_effort": "medium"}, False),
+            ({"enable_thinking": True}, False),
+            ({"chat_template_kwargs": {"enable_thinking": True}}, False),
+        ):
+            msgs, tools, kwargs = openai_to_messages({"messages": [USER], **body})
+            prompt = svc.render_prompt(msgs, tools, svc.thinking_kwargs(kwargs))
+            self.assertEqual(prompt.endswith(EMPTY), off, body)
+
     def test_thinking_cut_off(self):
         events = parse(HEAD + "still thinking <chan", 3, thinking=True)
         self.assertEqual(merged(events), [("reasoning", "still thinking <chan")])
