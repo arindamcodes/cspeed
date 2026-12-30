@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+VENV_BIN="${ROOT_DIR}/../.venv/bin"
+
+if [[ -x "${VENV_BIN}/cspeed-metal" ]]; then
+    exec "${VENV_BIN}/cspeed-metal" "$@"
+elif [[ -x "${VENV_BIN}/python3" ]]; then
+    export PYTHONPATH="${ROOT_DIR}/python:${PYTHONPATH:-}"
+    exec "${VENV_BIN}/python3" -m cspeed_metal.cli "$@"
+else
+    export PYTHONPATH="${ROOT_DIR}/python:${PYTHONPATH:-}"
+    exec python3 -m cspeed_metal.cli "$@"
+fi

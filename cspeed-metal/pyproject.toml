@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cspeed-metal"
+version = "0.2.0"
+description = "Pure Metal 4 C++20 Inkling-2-Mini + Native DFlash2 + Basalt N-gram inference engine & OpenAI API server for Apple Silicon"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "pydantic>=2.6",
+    "numpy>=1.26",
+    "transformers>=4.45",
+]
+
+[project.scripts]
+cspeed-metal = "cspeed_metal.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.setuptools.package-data]
+cspeed_metal = ["*.so"]

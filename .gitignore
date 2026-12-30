@@ -18,3 +18,10 @@ __pycache__/
 
 # Model weight packs
 *.basalt
+
+# Apple Silicon Metal 4 build/runtime artifacts
+*.cspeed
+*.so
+*.egg-info/
+cspeed-metal/build/
+cspeed-metal/run/
