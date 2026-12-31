@@ -30,6 +30,7 @@
 #include "basalt/program/ppl_gate.hpp"
 #include "basalt/program/tokenizer.hpp"
 #include "basalt/spec/draft_policy.hpp"
+#include "basalt/spec/engram_drafter.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
 
 #include <cuda_runtime.h>
@@ -517,6 +518,8 @@ public:
     std::unique_ptr<SplitPipe, SplitPipeDeleter> split_pipe_{};
     /// The batch windows' draft policy, which the runtime sets up, and each slot's sampling (slot_set_sampling).
     std::optional<basalt::spec::DraftPolicy> bpolicy{};
+    /// Global L3-resident DeepSeek Engram-style multi-order N-gram draft table shared across all 64 slots & 24 experiences.
+    std::unique_ptr<basalt::spec::GlobalEngramDrafter> engram{};
     int64_t gp_rounds_ = 0;
     GroupPolicy gpolicy{};   ///< how a round's windows are cut into groups, from the windows' measured cost
     SpecPolicy spolicy{};    ///< whether a round's slots draft, from the rounds' measured tokens a ms

@@ -322,7 +322,11 @@ bool Runtime::batch_round() {
                 }
         } else {
             confident = total_act > 1;
-            const int di_drafts = confident ? deepinfer_draft_cap(total_act, slot_session(slots_in[0]).max_window()) : kSpecMax;
+            const int eff_win = engram
+                ? std::max(slot_session(slots_in[0]).max_window(),
+                           std::min(slot_session(slots_in[0]).max_verify_window(), total_act <= 32 ? 8 : 7))
+                : slot_session(slots_in[0]).max_window();
+            const int di_drafts = confident ? deepinfer_draft_cap(total_act, eff_win) : kSpecMax;
             if (confident) per_slot_cap = std::min(cap, di_drafts + 1);
             std::vector<std::vector<double>> joint(slots_in.size());
             for (int i = 0; i < n_local; ++i) {

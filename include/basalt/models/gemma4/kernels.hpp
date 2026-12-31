@@ -126,8 +126,8 @@ void attn_decode_swa_cascade(const Attn& a, int rows, int n_segs, int max_seg_ro
                              int total_swa_tiles, void* stream);
 
 // ---- Multi-Family Shared-Prefix Cascade Tensor-Core Decode Attention (sm_120 INT8-QK + FP8-PV m16n8k32) --------------
-constexpr int kMaxCascadeGroups = 8;
-constexpr int kMaxCascadeTiles = 128;
+constexpr int kMaxCascadeGroups = 24;   ///< supports up to 24 concurrent experience prefix families simultaneously
+constexpr int kMaxCascadeTiles = 192;
 constexpr int kCascadeBM = 128;
 constexpr int kCascadePrefixSplitsMax = 32;
 constexpr int kCascadeTailSplitsMax = 32;

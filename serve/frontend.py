@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import re
 import threading
 from collections import OrderedDict
@@ -753,7 +754,16 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     if kwargs.get("enable_thinking") is False:
         kwargs = {"enable_thinking": False}
     kwargs.update(preserve_kwargs(template_kw.get("preserve_reasoning")))
-    return _late_system_to_user(messages), tools, kwargs
+    out_msgs = _late_system_to_user(messages)
+    # Optional CPU Engram contextual memory (enabled per-request via engram_memory=True or COGITX_ENGRAM_MEMORY=1).
+    # Deduplicates against the active prompt tail and never modifies the pinned system prefix (preserves Cascade cache).
+    engram_flag = req.get("engram_memory")
+    if engram_flag is True or (engram_flag is None and os.environ.get("COGITX_ENGRAM_MEMORY", "0") == "1"):
+        sid = req.get("session_id") or req.get("conversation_id") or req.get("user")
+        if isinstance(sid, str) and sid.strip():
+            from serve.engram_memory import GLOBAL_ENGRAM_MEMORY
+            out_msgs = GLOBAL_ENGRAM_MEMORY.augment_messages(sid.strip(), out_msgs)
+    return out_msgs, tools, kwargs
 
 
 BILLING_HEADER = "x-anthropic-billing-header:"

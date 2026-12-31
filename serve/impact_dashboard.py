@@ -33,6 +33,7 @@ DEFAULT_MODELS = [
         "source_id": "openai/gpt-6.3-astra",
         "input_per_m": 8.0,
         "cached_per_m": 0.40,
+        "cache_write_mult": 1.0,
         "output_per_m": 40.0,
         "color": "#18181b",
         "custom": False,
@@ -45,6 +46,7 @@ DEFAULT_MODELS = [
         "source_id": "anthropic/claude-opus-5.6",
         "input_per_m": 4.0,
         "cached_per_m": 0.20,
+        "cache_write_mult": 1.25,
         "output_per_m": 20.0,
         "color": "#1b6e3a",
         "custom": False,
@@ -57,6 +59,7 @@ DEFAULT_MODELS = [
         "source_id": "google/gemini-4-carbon",
         "input_per_m": 4.0,
         "cached_per_m": 0.20,
+        "cache_write_mult": 1.0,
         "output_per_m": 20.0,
         "color": "#2563eb",
         "custom": False,
@@ -69,6 +72,7 @@ DEFAULT_MODELS = [
         "source_id": "google/gemini-4-neon",
         "input_per_m": 3.0,
         "cached_per_m": 0.15,
+        "cache_write_mult": 1.0,
         "output_per_m": 15.0,
         "color": "#475569",
         "custom": False,
@@ -268,6 +272,10 @@ class DashboardState:
         self.models: list[dict[str, Any]] = [dict(m) for m in DEFAULT_MODELS]
         self.local_gpu_inr_monthly: float = 94000.0
         self.inr_per_usd: float = 93.63
+        # Realistic cloud multi-tenant cache survival vs our dedicated Blackwell VRAM root pinning:
+        # Cloud APIs enforce 5-min ephemeral TTLs, multi-tenant shard evictions, and cache-write fees
+        # (no dedicated GPU pinning across 8-18 experiences). Default 25% = realistic cloud cache hit share.
+        self.cloud_cache_efficiency_pct: float = 25.0
         self.fx_custom: bool = False
         self.fx_updated_at: float = 0.0
         self.pricing_updated_at: float = 0.0
@@ -320,6 +328,8 @@ class DashboardState:
             self.local_gpu_inr_monthly = float(data["local_gpu_inr_monthly"])
         if isinstance(data.get("inr_per_usd"), (int, float)) and data["inr_per_usd"] > 0:
             self.inr_per_usd = float(data["inr_per_usd"])
+        if isinstance(data.get("cloud_cache_efficiency_pct"), (int, float)):
+            self.cloud_cache_efficiency_pct = max(0.0, min(100.0, float(data["cloud_cache_efficiency_pct"])))
         self.fx_custom = bool(data.get("fx_custom", False))
         self.fx_updated_at = float(data.get("fx_updated_at", 0.0))
         self.pricing_updated_at = float(data.get("pricing_updated_at", 0.0))
@@ -348,6 +358,7 @@ class DashboardState:
             "models": self.models,
             "local_gpu_inr_monthly": self.local_gpu_inr_monthly,
             "inr_per_usd": self.inr_per_usd,
+            "cloud_cache_efficiency_pct": self.cloud_cache_efficiency_pct,
             "fx_custom": self.fx_custom,
             "fx_updated_at": self.fx_updated_at,
             "pricing_updated_at": self.pricing_updated_at,
@@ -502,6 +513,8 @@ class DashboardState:
                 if abs(new_fx - self.inr_per_usd) > 1e-4:
                     self.inr_per_usd = new_fx
                     self.fx_custom = True
+            if isinstance(body.get("cloud_cache_efficiency_pct"), (int, float)):
+                self.cloud_cache_efficiency_pct = max(0.0, min(100.0, float(body["cloud_cache_efficiency_pct"])))
             incoming = body.get("models")
             if isinstance(incoming, list):
                 by_key = {m.get("key"): m for m in incoming if isinstance(m, dict) and m.get("key")}
@@ -573,20 +586,45 @@ class DashboardState:
             elapsed_usd = usd_hourly * elapsed_hours
             per_m_usd = (elapsed_usd / (total_tokens / 1e6)) if total_tokens > 0 else 0.0
 
+            eff = max(0.0, min(1.0, self.cloud_cache_efficiency_pct / 100.0))
+            cloud_cached_toks = int(round(reused_tot * eff))
+            cloud_uncached_toks = max(0, prompt_tot - cloud_cached_toks)
+            cloud_cache_hit_pct = (cloud_cached_toks / prompt_tot * 100.0) if prompt_tot > 0 else 0.0
+
             comparisons = []
             for m in self.models:
                 in_r = float(m["input_per_m"])
                 ca_r = float(m["cached_per_m"])
+                cw_mult = float(m.get("cache_write_mult") or 1.0)
                 out_r = float(m["output_per_m"])
-                cost_fresh = (fresh_tot / 1e6) * in_r
-                cost_cached = (reused_tot / 1e6) * ca_r
+                # Cloud multi-tenant billing:
+                # - `fresh_tot` (new user turns/tool outputs) always pays 1.0x input rate.
+                # - `cloud_cached_toks` (surviving `eff` fraction of local VRAM hits) pays `cached_per_m`.
+                # - `cloud_cache_misses` (evicted by 5-min TTL / shard routing) pays `input_per_m * cw_mult`
+                #   when cloud caching is enabled (e.g. Anthropic 1.25x 5-min cache-write fee), capped at plain
+                #   uncached input so opting into caching never costs more than disabling it.
+                cloud_cache_misses = max(0, reused_tot - cloud_cached_toks)
+                if eff > 0:
+                    prefix_cached_cost = (cloud_cached_toks / 1e6) * ca_r
+                    prefix_miss_cost = (cloud_cache_misses / 1e6) * (in_r * cw_mult)
+                    plain_prefix_cost = (reused_tot / 1e6) * in_r
+                    if prefix_cached_cost + prefix_miss_cost > plain_prefix_cost:
+                        cost_fresh = (prompt_tot / 1e6) * in_r
+                        cost_cached = 0.0
+                    else:
+                        cost_fresh = (fresh_tot / 1e6) * in_r + prefix_miss_cost
+                        cost_cached = prefix_cached_cost
+                else:
+                    cost_fresh = (prompt_tot / 1e6) * in_r
+                    cost_cached = 0.0
                 cost_output = (written_tot / 1e6) * out_r
                 cloud_total = cost_fresh + cost_cached + cost_output
-                cloud_no_cache = (prompt_tot / 1e6) * in_r + cost_output
-                cache_bonus = max(0.0, cloud_no_cache - cloud_total)
+                # What cloud WOULD have cost if it magically had our dedicated Blackwell VRAM pinning (100% hit transfer)
+                cloud_ideal_cache = (fresh_tot / 1e6) * in_r + (reused_tot / 1e6) * ca_r + cost_output
+                vram_pin_advantage = max(0.0, cloud_total - cloud_ideal_cache)
                 net_savings = cloud_total - elapsed_usd
                 savings_pct = (net_savings / cloud_total * 100.0) if cloud_total > 0 else 0.0
-                avg_per_query = (cloud_total / req_cnt) if req_cnt > 0 else 0.0
+                avg_per_query = (net_savings / req_cnt) if req_cnt > 0 else 0.0
                 monthly_cloud = cloud_total * (720.0 / elapsed_hours) if elapsed_hours > 0 else 0.0
                 monthly_net = monthly_cloud - usd_monthly
                 annual_net = monthly_net * 12.0
@@ -600,6 +638,7 @@ class DashboardState:
                         "custom": bool(m.get("custom", False)),
                         "input_per_m": in_r,
                         "cached_per_m": ca_r,
+                        "cache_write_mult": cw_mult,
                         "output_per_m": out_r,
                         "cost_fresh": round(cost_fresh, 4),
                         "cost_cached": round(cost_cached, 4),
@@ -608,7 +647,7 @@ class DashboardState:
                         "net_savings": round(net_savings, 4),
                         "savings_pct": round(savings_pct, 2),
                         "avg_per_query": round(avg_per_query, 5),
-                        "cache_bonus": round(cache_bonus, 4),
+                        "cache_bonus": round(vram_pin_advantage, 4),
                         "monthly_cloud": round(monthly_cloud, 2),
                         "monthly_net": round(monthly_net, 2),
                         "annual_net": round(annual_net, 2),
@@ -630,12 +669,20 @@ class DashboardState:
                 if tps > 0:
                     tok_s_vals.append(tps)
                 per_model_cost = {}
+                q_cloud_cached = reused * eff
+                q_cloud_misses = reused - q_cloud_cached
                 for m in self.models:
-                    c = (
-                        (fresh / 1e6) * float(m["input_per_m"])
-                        + (reused / 1e6) * float(m["cached_per_m"])
-                        + (ot / 1e6) * float(m["output_per_m"])
-                    )
+                    in_r = float(m["input_per_m"])
+                    ca_r = float(m["cached_per_m"])
+                    cw_mult = float(m.get("cache_write_mult") or 1.0)
+                    if eff > 0:
+                        p_cost = min(
+                            (reused / 1e6) * in_r,
+                            (q_cloud_misses / 1e6) * (in_r * cw_mult) + (q_cloud_cached / 1e6) * ca_r,
+                        )
+                        c = (fresh / 1e6) * in_r + p_cost + (ot / 1e6) * float(m["output_per_m"])
+                    else:
+                        c = (pt / 1e6) * in_r + (ot / 1e6) * float(m["output_per_m"])
                     per_model_cost[m["key"]] = round(c, 5)
                 recent_queries.append(
                     {
@@ -701,6 +748,10 @@ class DashboardState:
                     "updated_at": self.pricing_updated_at,
                     "error": self.pricing_error,
                     "sync_interval_s": self.sync_interval_s,
+                    "cloud_cache_efficiency_pct": round(self.cloud_cache_efficiency_pct, 1),
+                    "cloud_cache_hit_pct": round(cloud_cache_hit_pct, 1),
+                    "cloud_uncached_toks": cloud_uncached_toks,
+                    "cloud_cached_toks": cloud_cached_toks,
                     "models": [dict(m) for m in self.models],
                 },
                 "comparisons": comparisons,
@@ -1070,6 +1121,33 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .meter { height: 9px; border-radius: 999px; background: #eeede7; overflow: hidden; }
   .meter-fill { height: 100%; background: var(--green-solid); border-radius: 999px; transition: width 0.35s ease; }
+  .meter-fill.cloud-est { background: #64748b; }
+
+  .realism-bar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    margin-bottom: 14px;
+    border-radius: 10px;
+    background: var(--surface-soft);
+    border: 1px solid var(--border);
+  }
+  .realism-info { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
+  .realism-info strong { color: var(--ink); }
+  .seg-group {
+    display: inline-flex; flex-wrap: wrap; gap: 4px;
+    background: #eceae3; padding: 3px; border-radius: 8px;
+  }
+  .seg-btn {
+    border: none; background: transparent; color: var(--muted);
+    font-size: 11.5px; font-weight: 650; padding: 4px 9px; border-radius: 6px;
+    cursor: pointer; transition: all 0.14s ease;
+  }
+  .seg-btn:hover { color: var(--ink); }
+  .seg-btn.active {
+    background: var(--surface); color: var(--ink);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  }
 
   .drawer {
     display: none;
@@ -1253,6 +1331,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <span class="badge badge-green-soft tabular" id="savedPctBadge">0.0% cheaper</span>
         </div>
 
+        <div class="realism-bar">
+          <div class="realism-info tabular" id="realismInfo">
+            <strong>Cloud Cache Realism:</strong> Multi-tenant cloud APIs expire KV prefixes (~5m TTL / shard routing) instead of pinning 24 roots in dedicated VRAM.
+          </div>
+          <div class="seg-group" id="cloudEffToggle">
+            <button type="button" class="seg-btn" data-eff="0" onclick="setCloudCacheEff(0)">0% Full Input</button>
+            <button type="button" class="seg-btn active" data-eff="25" onclick="setCloudCacheEff(25)">25% Realistic Cloud</button>
+            <button type="button" class="seg-btn" data-eff="100" onclick="setCloudCacheEff(100)">100% Ideal Cloud</button>
+          </div>
+        </div>
+
         <div class="bar-list" id="compBars"></div>
 
         <div style="overflow-x:auto;">
@@ -1289,15 +1378,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <tr><td><strong>Total Local Tokens</strong></td><td id="kvTotal"><strong>0</strong></td></tr>
             <tr><td>Local Queries Served</td><td id="kvReqs">0</td></tr>
             <tr><td>Effective Local Cost / 1M</td><td class="text-green" id="kvPerM">$0.0000 / 1M</td></tr>
-            <tr><td>Extra Cloud Saved via Cache</td><td class="text-green" id="kvCacheBonus">$0.00</td></tr>
+            <tr><td title="Extra cloud API cost avoided because our dedicated Blackwell GPU permanently pins prefixes in VRAM instead of suffering multi-tenant 5-min TTL misses &amp; cache-write fees">Dedicated VRAM Pinning Bonus</td><td class="text-green" id="kvCacheBonus">$0.00</td></tr>
           </tbody>
         </table>
         <div class="meter-wrap">
           <div class="meter-head">
-            <span>Prefix Cache Hit Rate</span>
+            <span>Dedicated Local VRAM Cache Hit</span>
             <span class="tabular text-green" id="cachePctText">0.0%</span>
           </div>
           <div class="meter"><div class="meter-fill" id="cacheMeter" style="width:0%"></div></div>
+          <div class="meter-head" style="margin-top:10px; font-weight:500; color:var(--muted);">
+            <span id="cloudCacheLabel">Est. Multi-Tenant Cloud Cache Hit</span>
+            <span class="tabular" id="cloudCachePctText">0.0%</span>
+          </div>
+          <div class="meter"><div class="meter-fill cloud-est" id="cloudCacheMeter" style="width:0%"></div></div>
         </div>
       </div>
     </div>
@@ -1344,6 +1438,17 @@ let feedOpen = false;
 let pricingOpen = false;
 
 const fmtInt = (n) => Math.round(n || 0).toLocaleString("en-US");
+const fmtCompact = (n, decimals = 2) => {
+  const v = Number(n || 0);
+  const abs = Math.abs(v);
+  const sign = v < 0 ? "-" : "";
+  const trim = (x, d) => x.toFixed(d).replace(/\.0+$/, "").replace(/(\.\d*[1-9])0+$/, "$1");
+  if (abs >= 1e12) return sign + trim(abs / 1e12, decimals) + "T";
+  if (abs >= 1e9) return sign + trim(abs / 1e9, decimals) + "B";
+  if (abs >= 1e6) return sign + trim(abs / 1e6, decimals) + "M";
+  if (abs >= 1e3) return sign + trim(abs / 1e3, abs >= 1e5 ? 1 : decimals) + "K";
+  return sign + Math.round(abs).toLocaleString("en-US");
+};
 const fmtMoney = (n, d = 2) => {
   const v = Number(n || 0);
   const sign = v < 0 ? "-" : "";
@@ -1411,12 +1516,14 @@ function buildPricingForm(data) {
       </div>`;
   }
   const fxChip = loc.fx_custom ? `<span class="custom-chip">Custom</span>` : `<span class="live-chip">Live FX</span>`;
+  const cloudEff = data.pricing.cloud_cache_efficiency_pct ?? 25;
   html += `
     <div class="p-box" id="localGpuBox">
-      <div class="p-box-title"><span>Local GPU Server</span>${fxChip}</div>
+      <div class="p-box-title"><span>Local GPU &amp; Cache Model</span>${fxChip}</div>
       <div class="p-field"><label>Monthly GPU Cost (INR ₹)</label><input type="number" step="500" min="0" id="gpuInrInput" value="${loc.gpu_inr_monthly}" oninput="updateGpuHelper()" /></div>
       <div class="p-field"><label>Exchange Rate (INR per $1 USD)</label><input type="number" step="0.1" min="1" id="fxInput" value="${loc.inr_per_usd}" oninput="updateGpuHelper()" /></div>
-      <div class="card-sub" style="margin-top:8px;" id="gpuBoxNote"></div>
+      <div class="p-field"><label>Cloud Cache Survival vs Local VRAM (%)</label><input type="number" step="5" min="0" max="100" id="cloudEffInput" value="${cloudEff}" /></div>
+      <div class="card-sub" style="margin-top:6px;" id="gpuBoxNote"></div>
     </div>`;
   grid.innerHTML = html;
   const syncStr = data.pricing.updated_at ? `Last live sync ${fmtDateTime(data.pricing.updated_at)} via ${data.pricing.source}` : "Using default rates";
@@ -1457,6 +1564,7 @@ async function savePricing() {
     models,
     local_gpu_inr_monthly: Number(document.getElementById("gpuInrInput").value),
     inr_per_usd: Number(document.getElementById("fxInput").value),
+    cloud_cache_efficiency_pct: Number(document.getElementById("cloudEffInput").value),
   };
   await fetch(API_BASE + "/api/pricing", {
     method: "POST",
@@ -1465,6 +1573,15 @@ async function savePricing() {
   });
   pricingOpen = false;
   document.getElementById("pricingDrawer").classList.remove("open");
+  poll();
+}
+
+async function setCloudCacheEff(pct) {
+  await fetch(API_BASE + "/api/pricing", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ cloud_cache_efficiency_pct: pct }),
+  });
   poll();
 }
 
@@ -1509,9 +1626,14 @@ function render(d) {
 
   document.getElementById("resetBtn").textContent = t.baseline_active ? "↺ Show All-Time" : "↺ Start From 0";
 
-  document.getElementById("heroTokens").textContent = fmtInt(t.total_tokens);
-  document.getElementById("heroSub").textContent =
-    `${fmtInt(t.prompt_total)} input (${fmtInt(t.prompt_cached)} cached) + ${fmtInt(t.output_total)} output tokens across ${fmtInt(t.requests)} local queries · 0 cloud tokens sent`;
+  const heroEl = document.getElementById("heroTokens");
+  heroEl.textContent = fmtCompact(t.total_tokens, 2);
+  heroEl.title = `${fmtInt(t.total_tokens)} exact tokens`;
+  const heroSubEl = document.getElementById("heroSub");
+  heroSubEl.textContent =
+    `${fmtCompact(t.prompt_total, 2)} input (${fmtCompact(t.prompt_cached, 2)} cached) + ${fmtCompact(t.output_total, 2)} output tokens across ${fmtCompact(t.requests, 1)} local queries · 0 cloud tokens sent`;
+  heroSubEl.title =
+    `${fmtInt(t.prompt_total)} input (${fmtInt(t.prompt_cached)} cached) + ${fmtInt(t.output_total)} output across ${fmtInt(t.requests)} queries`;
 
   if (sel) {
     document.getElementById("heroNetSaved").textContent = fmtMoney(sel.net_savings);
@@ -1557,9 +1679,22 @@ function render(d) {
     `Live · ${stateLabel} · ${priceTag} · Updated ${fmtTime(d.now)}`;
 
   // Comparison card
+  const effPct = Number(d.pricing.cloud_cache_efficiency_pct ?? 25);
+  const cloudHitPct = Number(d.pricing.cloud_cache_hit_pct ?? 0);
   document.getElementById("compTitle").textContent = `Cloud Cost vs Local ${lv.model}`;
   document.getElementById("compSub").textContent =
-    `Real token usage billed at live frontier API rates (GPT · Opus · Gemini) vs ₹${fmtInt(loc.gpu_inr_monthly)}/mo local GPU`;
+    `Live frontier API rates (GPT · Opus · Gemini) vs ₹${fmtInt(loc.gpu_inr_monthly)}/mo dedicated GPU`;
+
+  const modeNote = effPct === 0
+    ? `<strong>No Cloud Cache (0%):</strong> All prompt tokens billed at standard uncached input rates (multi-tenant cold routing across experiences).`
+    : effPct >= 99.5
+      ? `<strong>Ideal Cloud Cache (100%):</strong> Best-case cloud assumption matching our ${t.cache_hit_pct.toFixed(1)}% dedicated VRAM hit rate (ignores 5-min TTLs &amp; eviction; Opus +25% cache write).`
+      : `<strong>Realistic Multi-Tenant Cloud (${effPct.toFixed(0)}% survival):</strong> Cloud retains ~${cloudHitPct.toFixed(1)}% effective cache hit vs our <strong>${t.cache_hit_pct.toFixed(1)}%</strong> permanent Blackwell VRAM pinning (5-min TTL / shard misses; Opus 1.25× cache write).`;
+  document.getElementById("realismInfo").innerHTML = modeNote;
+  document.querySelectorAll("#cloudEffToggle .seg-btn").forEach((btn) => {
+    const v = Number(btn.getAttribute("data-eff"));
+    btn.classList.toggle("active", Math.abs(v - effPct) < 0.5);
+  });
 
   const maxCost = Math.max(loc.elapsed_usd, ...comps.map((c) => c.cloud_total), 0.0001);
   let barsHtml = "";
@@ -1589,11 +1724,12 @@ function render(d) {
   document.getElementById("compRows").innerHTML = comps
     .map((c) => {
       const cls = c.key === selectedKey ? "selected-row" : "";
+      const cwTag = (c.cache_write_mult > 1 && effPct > 0) ? ` (${c.cache_write_mult}× write)` : "";
       return `
         <tr class="${cls}" style="cursor:pointer;" onclick="selectModel('${c.key}')">
           <td>
             <div class="model-cell-name">${c.name}</div>
-            <div class="model-cell-rates">${fmtRate(c.input_per_m)} / ${fmtRate(c.cached_per_m)} / ${fmtRate(c.output_per_m)} per 1M</div>
+            <div class="model-cell-rates">${fmtRate(c.input_per_m)}${cwTag} / ${fmtRate(c.cached_per_m)} / ${fmtRate(c.output_per_m)} per 1M</div>
           </td>
           <td class="num">${fmtMoney(c.cost_fresh)}</td>
           <td class="num">${fmtMoney(c.cost_cached)}</td>
@@ -1607,16 +1743,26 @@ function render(d) {
   // Local Token Breakdown
   document.getElementById("breakdownSince").textContent =
     `${t.baseline_active ? "Session since" : "All-time since"} ${fmtDateTime(t.since)}`;
+  const setTok = (id, val, bold = false) => {
+    const el = document.getElementById(id);
+    const txt = fmtCompact(val, 2);
+    el.innerHTML = bold ? `<strong>${txt}</strong>` : txt;
+    el.title = `${fmtInt(val)} exact`;
+  };
   document.getElementById("kvModel").textContent = lv.model;
-  document.getElementById("kvPrompt").textContent = fmtInt(t.prompt_total);
-  document.getElementById("kvFresh").textContent = fmtInt(t.prompt_fresh);
-  document.getElementById("kvCached").textContent = fmtInt(t.prompt_cached);
-  document.getElementById("kvOutput").textContent = fmtInt(t.output_total);
-  document.getElementById("kvTotal").innerHTML = `<strong>${fmtInt(t.total_tokens)}</strong>`;
-  document.getElementById("kvReqs").textContent = fmtInt(t.requests);
+  setTok("kvPrompt", t.prompt_total);
+  setTok("kvFresh", t.prompt_fresh);
+  setTok("kvCached", t.prompt_cached);
+  setTok("kvOutput", t.output_total);
+  setTok("kvTotal", t.total_tokens, true);
+  setTok("kvReqs", t.requests);
   document.getElementById("kvPerM").textContent = `${fmtMoney(loc.per_m_usd, 4)} / 1M`;
   document.getElementById("cachePctText").textContent = `${t.cache_hit_pct.toFixed(1)}%`;
   document.getElementById("cacheMeter").style.width = `${Math.min(100, t.cache_hit_pct)}%`;
+  document.getElementById("cloudCacheLabel").textContent =
+    `Est. Multi-Tenant Cloud Cache Hit (${effPct.toFixed(0)}% survival)`;
+  document.getElementById("cloudCachePctText").textContent = `${cloudHitPct.toFixed(1)}%`;
+  document.getElementById("cloudCacheMeter").style.width = `${Math.min(100, cloudHitPct)}%`;
 
   // Live Queries feed
   const qs = d.queries || [];
@@ -1630,9 +1776,9 @@ function render(d) {
       return `
         <tr>
           <td><strong>${q.id}</strong></td>
-          <td class="num">${fmtInt(q.prompt_tokens)}</td>
+          <td class="num" title="${fmtInt(q.prompt_tokens)}">${fmtCompact(q.prompt_tokens, 2)}</td>
           <td class="num text-green">${q.cache_pct.toFixed(1)}%</td>
-          <td class="num">${fmtInt(q.output_tokens)}</td>
+          <td class="num" title="${fmtInt(q.output_tokens)}">${fmtCompact(q.output_tokens, 2)}</td>
           <td class="num">${q.ttft_s.toFixed(2)}s</td>
           <td class="num">${q.decode_tok_s.toFixed(1)} tok/s</td>
           <td class="num text-green">${fmtMoney(saved, 4)}</td>

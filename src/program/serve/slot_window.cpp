@@ -41,7 +41,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         return;
     }
     const int own_limit = s.window_limit(sl.p);
-    const int most = (int) std::min<int64_t>({(int64_t) s.max_window(), slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit,
+    const int base_win = engram ? std::max(s.max_window(), std::min(s.max_verify_window(), 12)) : s.max_window();
+    const int most = (int) std::min<int64_t>({(int64_t) base_win, slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit,
                                               own_limit > 0 ? (int64_t) own_limit : INT64_MAX});
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
@@ -61,6 +62,17 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
                 w.T = std::min(pk.t, most);
                 w.from_sfx = true;
             }
+        }
+    }
+    // Global L3-resident Engram N-gram proposal: fires on high-confidence cross-experience order>=4 matches when
+    // per-slot lookup missed and neural drafter is absent, agrees on token 0, or has low first-token confidence.
+    if (!w.from_sfx && engram && most >= 2 && !is_tree) {
+        int em = 0;
+        const int ek = engram->propose_after(sl.ids.data(), sl.ids.size(), &sl.x, 1, most - 1, sl.sbuf, 0.72f, 4, &em);
+        if (ek >= 4 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || sl.dprob[0] < 0.82f) && ek + 1 > w.T) {
+            w.T = std::min(ek + 1, most);
+            w.from_sfx = true;
+            w.match = em;
         }
     }
     int T = w.T;
@@ -277,6 +289,10 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         ++sl.p;
         sl.x = y;
         if (sl.sfx) sl.sfx->append(y);
+        if (engram) {
+            if (sl.produced == 1 && sl.ids.size() >= 4) engram->learn_span(sl.ids.data(), sl.ids.size(), 1, 512);
+            engram->learn_step(sl.ids.data(), sl.ids.size(), y, 2);
+        }
         line += " " + std::to_string(y);
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
         fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;
@@ -401,6 +417,29 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
                 if (ext > 0 && tail_match >= 6) {
                     const float q = (float) bpolicy->lookup_rate(tail_match);
                     for (int j = 0; j < ext; ++j) sl.dprob[sl.n_dr + j] = q;
+                    sl.n_dr += ext;
+                }
+            }
+        }
+        // Global L3-resident Engram neural-draft tail extension (concurrency-aware cap: 11 solo, 7 mid-batch, 6 at C=64
+        // so 64 x 7 = 448 = kBatchRows never triggers batch splitting!).
+        if (engram && sl.n_dr >= 2 && (sl.guard == nullptr || !sl.guard->on())) {
+            int n_act_slots = 0;
+            for (const BSlot& s_chk : bs)
+                if (s_chk.active) ++n_act_slots;
+            const int verify_lim = std::min((int) std::size(sl.dr), std::max(1, s.max_verify_window() - 1));
+            const int ext_cap = std::min(verify_lim, lone_round ? 11 : (n_act_slots <= 32 ? 7 : 6));
+            if (sl.n_dr < ext_cap) {
+                double joint = 1.0;
+                for (int i = 0; i < sl.n_dr; ++i) joint *= (double) sl.dprob[i];
+                if (joint >= 0.45) {
+                    int32_t ext_prefix[16];
+                    const int np = std::min(sl.n_dr, 15);
+                    ext_prefix[0] = sl.x;
+                    std::copy(sl.dr, sl.dr + np, ext_prefix + 1);
+                    const int ext = engram->propose_after(sl.ids.data(), sl.ids.size(), ext_prefix, (size_t) (np + 1),
+                                                          ext_cap - sl.n_dr, sl.dr + sl.n_dr, 0.65f, 3);
+                    for (int j = 0; j < ext; ++j) sl.dprob[sl.n_dr + j] = 0.88f;
                     sl.n_dr += ext;
                 }
             }
