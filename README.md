@@ -1,5 +1,8 @@
 # cspeed — High-Concurrency Blackwell Inference Engine (Paged-KV + PTX FP4 + Cascade Tensor-Core Attention)
 
+> **Gemma 4 12B QAT + 24-Group Cascade + Engram (`engram_gemma` / `gemma_engram`):**
+> See **[`README_GEMMA_ENGRAM.md`](README_GEMMA_ENGRAM.md)** for the complete model download list (`google/gemma-4-12B-it-qat-q4_0-unquantized`, `google/gemma-4-12B-it-assistant`, Ollama QAT GGUF conversion), Blackwell CUDA 13 build steps, `serve_cogitx_12b_qat.sh` & Impact Dashboard launch commands, and `C=64` / `541 tok/s` Engram benchmark reproduction steps.
+
 **cspeed** is an ultra-optimized Blackwell CUDA inference server for **Inkling-2-Mini (26B MoE, NVFP4-MX8)** (`cogitx-slm-moe`) built on top of Basalt v0.8.0 (MIT License), engineered for **high-concurrency multi-user & long-context agentic serving** over an **OpenAI-compatible API**.
 
 ### Key Engineering Features
