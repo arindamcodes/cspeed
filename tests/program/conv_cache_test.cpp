@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <vector>
 
+using basalt::program::conv_cache::auto_pool_bytes;
 using basalt::program::conv_cache::eviction_victim;
 using basalt::program::conv_cache::pool_checkpoints;
 using basalt::program::conv_cache::pool_most;
@@ -88,6 +89,23 @@ int run_conv_cache_test() {
         check(r.first == 2 && r.second == 0, "only roots left: the least recently used root");
         const auto e = pool_victim({{}, {}});
         check(e.first == 2, "every chain empty: none");
+    }
+    {
+        const uint64_t mib = 1ull << 20;
+        const uint64_t gib = 1ull << 30;
+        const uint64_t ck = 64 * mib;
+        check(auto_pool_bytes(4096 * mib, ck, 6, 1, 128 * gib, true) == 4096 * mib,
+              "auto_pool_bytes: single slot keeps base 4 GiB");
+        check(auto_pool_bytes(4096 * mib, ck, 6, 16, 128 * gib, true) == 4096 * mib,
+              "auto_pool_bytes: 16 slots (61*64MiB <= 4GiB) keeps base 4 GiB");
+        const uint64_t scaled64 = auto_pool_bytes(4096 * mib, ck, 6, 64, 128 * gib, true);
+        check(scaled64 == (pool_most(6, 64) + 1) * ck && pool_checkpoints(scaled64, ck, 6, 64) == pool_most(6, 64),
+              "auto_pool_bytes: 64 slots on 128 GiB RAM scales to full pool_most (204)");
+        const uint64_t capped64 = auto_pool_bytes(4096 * mib, ck, 6, 64, 32 * gib, true);
+        check(capped64 == 8 * gib && pool_checkpoints(capped64, ck, 6, 64) == 127,
+              "auto_pool_bytes: 64 slots on 32 GiB RAM caps safely at 25% RAM (8 GiB, 127 ckpts > 64 slots)");
+        check(auto_pool_bytes(4096 * mib, ck, 6, 64, 8 * gib, true) == 4096 * mib,
+              "auto_pool_bytes: tight RAM never shrinks below base 4 GiB");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

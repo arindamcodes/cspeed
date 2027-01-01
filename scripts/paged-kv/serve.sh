@@ -15,6 +15,8 @@
 #   PAGED_KV_BLOCKS     (default: 0)            Fixed 32-token block count (0 = auto from VRAM pool)
 #   PAGED_KV_SNAPSHOT_MIB (default: 0)          Host RAM cap in MiB for hybrid boundary snapshots (0 = auto 25% RAM, 2..32 GiB)
 #   REASONING_EFFORT    (default: none)         Default reasoning_effort: none|minimal|low|medium|high|max
+#   CONVERSATION_CACHE_MIB (default: 98304 qwen4) Host RAM conversation cache in MiB
+#   CHECKPOINT_POOL_MIB    (default: 16384 qwen4) Page-locked GDN checkpoint pool in MiB (fits 3/slot at C=64)
 #   GPU_INDEX           (default: 0)            CUDA GPU index
 #   VRAM_RESERVE_MIB    (default: 2048)         VRAM headroom reserved for OS/graphics
 #   RAM_RESERVE_MIB     (default: 2048)         System RAM headroom reserved
@@ -71,6 +73,7 @@ if [[ "${MODEL_FAMILY}" == "qwen4" ]]; then
     DRAFTER="${DRAFTER:-dflash2}"
     PLE_IO="${PLE_IO:-ram}"
     CONVERSATION_CACHE_MIB="${CONVERSATION_CACHE_MIB:-98304}"
+    CHECKPOINT_POOL_MIB="${CHECKPOINT_POOL_MIB:-16384}"
     REASONING_EFFORT="${REASONING_EFFORT:-medium}"
     PAGED_KV="${PAGED_KV:-false}"
     PAGED_KV_EVICTION="${PAGED_KV_EVICTION:-lru}"
@@ -86,6 +89,7 @@ else
     DRAFTER="${DRAFTER:-}"
     PLE_IO="${PLE_IO:-}"
     CONVERSATION_CACHE_MIB="${CONVERSATION_CACHE_MIB:-0}"
+    CHECKPOINT_POOL_MIB="${CHECKPOINT_POOL_MIB:-0}"
     REASONING_EFFORT="${REASONING_EFFORT:-none}"
     PAGED_KV="${PAGED_KV:-true}"
     PAGED_KV_EVICTION="${PAGED_KV_EVICTION:-lru}"
@@ -117,7 +121,7 @@ fi
 
 export MODEL_FAMILY MODEL_PATH MODEL_ALIAS GPU_INDEX KV_FORMAT MAX_CONTEXT MAX_RUNNING REASONING_EFFORT ANSWER_ROOM
 export VRAM_RESERVE_MIB RAM_RESERVE_MIB PAGED_KV PAGED_KV_EVICTION PAGED_KV_BLOCKS PAGED_KV_SNAPSHOT_MIB HOST PORT MAX_QUEUE API_KEY
-export KV_POOL DRAFTER PLE_IO CONVERSATION_CACHE_MIB
+export KV_POOL DRAFTER PLE_IO CONVERSATION_CACHE_MIB CHECKPOINT_POOL_MIB
 # Re-run config writer with exported env vars
 python3 - "${CONFIG_OUT}" <<'PYEOF'
 import json, os, sys
@@ -149,6 +153,9 @@ if family == "qwen4":
     cc_mib = int(os.environ.get("CONVERSATION_CACHE_MIB", "0"))
     if cc_mib > 0:
         model_entry["conversation-cache-mib"] = cc_mib
+    cp_mib = int(os.environ.get("CHECKPOINT_POOL_MIB", "0"))
+    if cp_mib > 0:
+        model_entry["checkpoint-pool-mib"] = cp_mib
 else:
     model_entry["paged-kv"] = as_bool(os.environ["PAGED_KV"])
     model_entry["paged-kv-eviction"] = os.environ["PAGED_KV_EVICTION"]

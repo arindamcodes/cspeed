@@ -72,6 +72,20 @@ inline size_t pool_checkpoints(uint64_t pool_bytes, uint64_t checkpoint_bytes, i
     return fit < 2 ? 0 : (size_t) std::min(fit - 1, most);
 }
 
+/// Auto-scaled checkpoint pool byte budget when --checkpoint-pool-mib was not explicitly set:
+/// for multi-slot serving (--max-running > 1), scales up to hold `pool_most(prompt_cache, slots) + 1`
+/// checkpoints (3 per slot + solo chains + 1 in-flight save) so `pool_victim()` never deadlocks by
+/// evicting Turn-2+ checkpoints when `pool_checkpoints < slots`. Bounded safely to 25% of `ram_budget`
+/// (floored at `base_bytes`) so smaller-RAM hosts are never starved.
+inline uint64_t auto_pool_bytes(uint64_t base_bytes, uint64_t checkpoint_bytes, int64_t prompt_cache, int64_t slots,
+                                uint64_t ram_budget, bool ram_known) {
+    if (prompt_cache <= 0 || checkpoint_bytes == 0 || slots <= 1) return base_bytes;
+    const uint64_t need = (uint64_t) (pool_most(prompt_cache, slots) + 1) * checkpoint_bytes;
+    if (need <= base_bytes) return base_bytes;
+    const uint64_t cap = ram_known ? std::max(base_bytes, ram_budget / 4) : need;
+    return std::min(need, cap);
+}
+
 /// The checkpoint to drop once the chains hold more than the pool: `chains[c]` are chain c's stamps, its root first.
 /// The least recently used one that is no chain's root; a root (a head other chats share) only when nothing else is
 /// left.  {chains.size(), 0} when every chain is empty.

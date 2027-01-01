@@ -40,7 +40,23 @@ bool SessionRuntime::reserve_checkpoints() {
     const size_t bytes = session().running_bytes();
     check_bytes = bytes;
     if (bytes == 0) return true;
-    const size_t asked = basalt::program::conv_cache::pool_checkpoints((uint64_t) o.checkpoint_pool_mib << 20, bytes,
+    const size_t held = basalt::core::CheckpointBytes::allocator_type::reserved_bytes() / bytes;
+    bool known = false;
+    const uint64_t budget = basalt::platform::ram_budget(&known);
+    const uint64_t reserve_ram = basalt::platform::ram_reserve();
+    const uint64_t free_ram = known ? budget + reserve_ram : 0;
+    const uint64_t base_pool_bytes = (uint64_t) o.checkpoint_pool_mib << 20;
+    const uint64_t effective_pool_bytes =
+        o.checkpoint_pool_mib_given
+            ? base_pool_bytes
+            : basalt::program::conv_cache::auto_pool_bytes(base_pool_bytes, bytes, o.prompt_cache, o.batch,
+                                                           budget + (uint64_t) held * bytes, known);
+    if (effective_pool_bytes > base_pool_bytes) {
+        basalt::log::info("basalt serve",
+                          "checkpoint pool auto-scaled from %lld MiB to %.0f MiB for %d slots",
+                          (long long) o.checkpoint_pool_mib, (double) effective_pool_bytes / 1048576.0, o.batch);
+    }
+    const size_t asked = basalt::program::conv_cache::pool_checkpoints(effective_pool_bytes, bytes,
                                                                        o.prompt_cache, o.batch);
     check_pool = asked;
     if (asked == 0) {
@@ -52,11 +68,6 @@ bool SessionRuntime::reserve_checkpoints() {
     // The blocks a model's load reserved before its RAM tiers read the free memory (the solo chain's, so a RAM copy
     // plans beside them) are the pool's first; the rest take what the load left: the host RAM that exists, less what
     // a request and a deferred save still need after it.
-    const size_t held = basalt::core::CheckpointBytes::allocator_type::reserved_bytes() / bytes;
-    bool known = false;
-    const uint64_t budget = basalt::platform::ram_budget(&known);
-    const uint64_t reserve_ram = basalt::platform::ram_reserve();
-    const uint64_t free_ram = known ? budget + reserve_ram : 0;
     const uint64_t headroom = basalt::platform::kRamHardFloor + basalt::core::CheckpointDeferral::kBounceBytes;
     size_t pool = asked;
     if (known) {

@@ -229,7 +229,13 @@ int cache_size(Context& context) {
                 // the load reserves the solo chain's blocks before the RAM copy plans; the serve start tops the pool up to the
                 // slots' count after it, in running states of its own size (the first card's session with its head, on a
                 // layer split too), and those blocks are mapped too
-                const uint64_t limit = (uint64_t) o.checkpoint_pool_mib << 20;
+                const uint64_t base_limit = (uint64_t) o.checkpoint_pool_mib << 20;
+                const uint64_t ram_avail = pf.ram_known && pf.pinnable > pf.ram_reserve ? pf.pinnable - pf.ram_reserve : 0;
+                const uint64_t limit =
+                    o.checkpoint_pool_mib_given
+                        ? base_limit
+                        : basalt::program::conv_cache::auto_pool_bytes(base_limit, lb.checkpoint > 0 ? lb.checkpoint : bytes,
+                                                                       o.prompt_cache, o.batch, ram_avail, pf.ram_known);
                 pf.checkpoints = checkpoint_blocks(bytes, parts, limit, o.prompt_cache, 0).pinned;
                 pf.checkpoint_topup = checkpoint_topup(pf.checkpoints, lb.checkpoint, limit, o.prompt_cache, o.batch);
             }
