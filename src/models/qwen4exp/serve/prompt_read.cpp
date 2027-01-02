@@ -329,6 +329,10 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     // `auto:N` and a fixed N keep the operator's number.  (Chunking changes the GEMM tiles and so the rounding of
     // a prompt's K/V; the answers can differ from another chunking by greedy near-ties.)
     int64_t cap = rt_.read_cap();
+    // Under multi-slot batch serving with active decoders (`beside_`), bound auto prefill chunks to 4096 tokens
+    // (~130 ms) so long-history prefills stay inside dedicated `p.own` buffers (avoiding expert-cache loans)
+    // and yield 4x sooner to arriving short-search shoppers while keeping full 16K chunks when idle.
+    if (beside_ && rt_.o.prefill_auto && rt_.o.batch > 1) cap = std::min<int64_t>(cap, 4096);
     // Loan limits beside decoding slots: the loan stays within kLendCapDecoding slots (they keep their experts in
     // the cache) and takes only slots whose expert has a RAM copy (a lent slot is refilled from RAM, never read
     // from the file, while the slots decode).  A read that runs alone, on an idle engine or while the slots wait

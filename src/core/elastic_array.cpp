@@ -97,6 +97,49 @@ uint64_t ElasticArray::pin_prefix(uint64_t limit_bytes, std::vector<PinnedExtent
 uint64_t ElasticArray::attach_pinned(const std::vector<PinnedExtent>& pinned, KvReservoir* reservoir, std::string& err) {
     if (unusable_ || plain_ || !base_ || pinned.empty()) return 0;
     const OnDevice on_device(device_);
+    // Fast path: if this slot already maps the exact same immutable RO SharedHandles at offset 0, skip
+    // unmapping & remapping them (0 VMM syscalls). Keep at most one private writable boundary extent above
+    // the shared prefix and zero it on-device so copy_pinned_tail / slot_kv_back incur zero page churn
+    // while guaranteeing zero cross-user data leakage.
+    uint64_t expected_end = 0;
+    bool already_mapped = extents_.size() >= pinned.size();
+    for (size_t i = 0; i < pinned.size(); ++i) {
+        const PinnedExtent& pe = pinned[i];
+        if (pe.off != expected_end || pe.off + pe.bytes > reserved_ || !pe.shared) {
+            already_mapped = false;
+            break;
+        }
+        expected_end = pe.off + pe.bytes;
+        if (already_mapped) {
+            const Extent& ex = extents_[i];
+            if (ex.off != pe.off || ex.bytes != pe.bytes || ex.handle != pe.handle ||
+                ex.shared.get() != pe.shared.get()) {
+                already_mapped = false;
+            }
+        }
+    }
+    if (already_mapped && expected_end > 0 && shared_bytes_ >= expected_end) {
+        if (extents_.size() > pinned.size()) {
+            const Extent& tail = extents_[pinned.size()];
+            if (!tail.is_alias && !tail.shared && tail.off == expected_end) {
+                const uint64_t keep_end = tail.off + tail.bytes;
+                if (backed_ > keep_end) trim(keep_end);
+                if (!unusable_ && backed_ >= keep_end) {
+                    if (cudaMemsetAsync(base_ + expected_end, 0, (size_t) (keep_end - expected_end)) != cudaSuccess) {
+                        err = "cudaMemsetAsync failed on reused boundary extent during attach_pinned";
+                        unusable_ = true;
+                        return 0;
+                    }
+                }
+            } else {
+                trim(expected_end);
+            }
+        }
+        if (unusable_) return 0;
+        shared_bytes_ = expected_end;
+        reservoir_ = pinned.front().shared->reservoir ? pinned.front().shared->reservoir : reservoir;
+        return expected_end;
+    }
     trim(0);
     if (unusable_ || backed_ != 0) return 0;
     uint64_t shared_end = 0;

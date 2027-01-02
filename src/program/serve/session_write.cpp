@@ -206,13 +206,15 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
     if (ram_on) {
         const auto cover = conversations->covers_park(live, live_imgs, checks, cvec_cached);
-        // Under multi-slot batch serving, if the outgoing 1-turn conversation only extends a pinned VRAM root
-        // or an already-parked system-prompt root checkpoint by a short tail (< 512 tokens), skip parking a
-        // redundant multi-hundred-MiB duplicate copy (multi-turn / unique-context users >= 512 tokens still park).
+        // Under multi-slot batch serving, if the outgoing short session only extends a pinned VRAM root by
+        // < 2048 tokens (or an already-parked RAM root by < 512 tokens), skip synchronously parking a redundant
+        // multi-hundred-MiB duplicate copy (~40 ms GPU-wide stall + ~330 MiB RAM per churned user); re-attaching
+        // the VRAM-pinned root (<0.5 ms) + prefilling <2K tokens is faster and keeps host RAM flat. Longer
+        // multi-turn histories (>= 2048 unique tokens past root) still park to RAM as before.
         if (!cover && o.batch > 1 && live_imgs.empty()) {
             if (session().vram_prefix_enabled() && live.size() >= 1024) {
                 const int64_t vm = session().vram_prefix_match(live.data(), (int64_t) live.size());
-                if (vm >= 1024 && (int64_t) live.size() - vm < 512) return true;
+                if (vm >= 1024 && (int64_t) live.size() - vm < 2048) return true;
             }
             const ConvCheckpoint* root_ck = nullptr;
             for (const ConvCheckpoint& c : checks)

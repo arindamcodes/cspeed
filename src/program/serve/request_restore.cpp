@@ -181,6 +181,16 @@ Flow Request::restore() {
     slot_tokens = from.tokens;
     slot_ck = from.at;
     slot_chain = from.chain;
+    // copy_from_slot copies the source slot's running checkpoint over PCIe (~20 ms GPU-wide stall).
+    // When own_slot already holds a prefix within 64 tokens (e.g. a shared 8K system root + a few prompt
+    // tokens), prefilling <= 64 tokens in place (~2 ms) is far faster than stalling all decoding slots;
+    // for larger shared deltas (> 64 tokens, e.g. 200+ token tool turns), copy_from_slot wins over prefill.
+    if (slot_source >= 0 && resume > 0 && runtime_.check_bytes > 0 && slot_tokens <= resume + 64) {
+        slot_source = -1;
+        slot_tokens = 0;
+        slot_ck = nullptr;
+        slot_chain = nullptr;
+    }
     paged_tokens = 0;
     if (runtime_.paged_kv_enabled() && runtime_.req_imgs.empty() && want_cvec == runtime_.cvec_cached) {
         const int64_t max_prefix = n > 1 ? n - 1 : 0;
@@ -222,10 +232,15 @@ Flow Request::restore() {
         const int64_t max_prefix = n > 1 ? n - 1 : 0;
         if (max_prefix >= 1024) {
             const int64_t vm = runtime_.vram_prefix_match(ids32.data(), max_prefix);
-            if (vm > resume && vm >= slot_tokens && vm >= paged_tokens) {
+            // Attaching a VRAM-resident pinned root is pure D2D (~1-3 ms) vs ~20 ms PCIe host-RAM
+            // checkpoint copy in copy_from_slot; prefer the pinned VRAM root whenever another slot only
+            // leads it by a tiny shared user-turn margin (<= 64 tokens).
+            if (vm > resume && vm + 64 >= slot_tokens && vm >= paged_tokens) {
                 vram_prefix_tokens = vm;
                 slot_source = -1;
                 slot_tokens = 0;
+                slot_ck = nullptr;
+                slot_chain = nullptr;
                 paged_tokens = 0;
             }
         }
@@ -239,9 +254,11 @@ Flow Request::restore() {
     on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
                        : basalt::core::ConversationStore::Match{};
     const int64_t best_live = std::max({resume, slot_tokens, paged_tokens, vram_prefix_tokens});
+    // Avoid a ~25-40 ms PCIe RAM-park restore if an in-place or VRAM-pinned prefix is already within 256 tokens.
+    const int64_t ram_floor = (best_live >= 1024 && runtime_.check_bytes > 0) ? best_live + 256 : best_live;
     from_disk = on_disk.tokens > std::max(best_live, parked.tokens);
     incoming_lent = false;
-    if (!from_disk && parked.tokens > best_live) {
+    if (!from_disk && parked.tokens > ram_floor) {
         incoming_lent = runtime_.conversations->shares_start_only(parked);
         runtime_.conversations->note_hit(parked.index);
         incoming.emplace(runtime_.conversations->take(parked.index));
