@@ -239,6 +239,7 @@ public:
     size_t cells_bytes(int64_t positions) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    model::Result restore_cells_from(const std::vector<core::ConversationKv>& kv, int64_t from_pos, int64_t positions) override;
     bool copies_cells() const override { return !pooled_.empty(); }
     bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
     model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
@@ -250,6 +251,8 @@ public:
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
     int prefill_window_rows() const override { return pooled_.empty() ? 0 : kChunk; }
+    bool prefill_yieldable() const override { return !pooled_.empty(); }
+    int prompt_fold_window() const override { return !pooled_.empty() ? max_window() : 1; }
     // with experts off the card a chunk's prompt path takes the tier's copies for its staging (PromptPath::begin shrinks
     // it): its chunks read between the windows, which run on the whole tier
     int prefill_beside_rows() const override { return m_.experts_off() ? std::numeric_limits<int>::max() : 1; }

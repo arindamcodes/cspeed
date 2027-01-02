@@ -200,18 +200,28 @@ g++ -O3 -std=c++20 -Iinclude tools/engram_draft_cpu_bench.cpp -o /tmp/engram_ben
 
 # 6. 8-Experience growing context (8K -> 124K) benchmark
 .venv/bin/python benchmarks/paged-kv/bench_8exp_growing_124k.py
+
+# 7. Cartesian Grocery 64-Shopper End-to-End GPU Benchmark (Ramp, Steady 64, 12K-124K Long Histories,
+#    Compaction Engram A/B + Cross-User Isolation, Idle Return, Burst 64->96->128->64)
+#    Diagnostic run (~12 min, 0.15x stress pacing):
+.venv/bin/python benchmarks/cartesian_grocery/bench_cartesian_grocery.py --mode diagnostic --url http://127.0.0.1:8001
+#    Full production soak run (20m Ramp + 60m Steady 64 + Long Histories + 5m Idle Return + 20m Burst, 1.0x human pacing):
+.venv/bin/python benchmarks/cartesian_grocery/bench_cartesian_grocery.py --mode full --url http://127.0.0.1:8001
 ```
 
 ### Reference Results (RTX PRO 6000 Blackwell `96 GiB`, `Gemma-4-12B-it-QAT-F8.basalt`)
 
 | Benchmark / Check | Measured Result |
 |---|---|
-| `gemma4_kernels_parity` (incl. `G=16` mixed independent + Cascade) | **ALL OK** (`557.4 TFLOPS` peak) |
+| `gemma4_kernels_parity` (incl. `G=16` mixed independent + Cascade) | **ALL OK** (`557.5 TFLOPS` peak) |
 | `18`-Experience VMM Root Prefix Pinning (`18 × 8K` distinct prompts) | **18/18 pinned** (`87.0 / 97.9 GiB` VRAM), `99.3%–99.5%` cache hit |
 | `C=64` Concurrent Q&A across 18 experiences (`8K` prompt) | **`39.5 tok/s`** p50/user · **`1,438 tok/s`** aggregate · `0/64` `<pad>` |
 | `C=64` Concurrent Tool Calling across 18 experiences | **`64/64` (`100%`)** valid structured tool calls · `0/64` `<pad>` |
 | `C=1` Warm Engram @ `8K` context (Q&A / Tool Calling) | **`541.1 tok/s`** (`draft_len=8.50`) / **`508.9 tok/s`** (`draft_len=7.40`) |
-| Option A (`engram_memory: true`) Post-Compaction Exact Recall | **PASS** (`96.2%` prefix cache preserved) |
+| **Cartesian Grocery Steady 64 (`1.0×` human pacing, `8K` shared prefix)** | **First card `p95=1.08s`** (`≤5s`) · **First visible `p95=1.85s`** (`≤3s`) · **Simple `p95=5.30s`** (`≤8s`) · **Complex `p95=6.72s`** (`≤20s`) · **`100.0%` turns & tool args** · **`99.24%` cache** · **`0` blockers** |
+| **Cartesian Grocery Long Histories (`16×12K..2×124K` = `1.79M` KV tok)** | **`64/64` OK** (`0` OOM, `0` preemptions) · **Compaction recall `12/12` (`100%`) via `X-Session-Id` header** · **Cross-user leakage `0/12`** |
+| **Cartesian Grocery Idle Return (`32` pause → `32` new → `32` return)** | **`32/32` (`100%`) cart recall** · `p95=4.27s` · `98.7%` cache hit |
+| **Cartesian Grocery Extreme Stress (`0.15×`, `553.2 turns/min`) + Burst `128`** | **`3,834/3,834` (`100%`) real turns OK** · `0` evictions · `restored_ms=7.2ms` |
 
 ---
 

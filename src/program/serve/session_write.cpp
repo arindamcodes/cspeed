@@ -206,13 +206,14 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
     if (ram_on) {
         const auto cover = conversations->covers_park(live, live_imgs, checks, cvec_cached);
-        // Under multi-slot batch serving, if the outgoing 1-turn conversation only extends a pinned VRAM root
-        // or an already-parked system-prompt root checkpoint by a short tail (< 512 tokens), skip parking a
-        // redundant multi-hundred-MiB duplicate copy (multi-turn / unique-context users >= 512 tokens still park).
+        // Under multi-slot batch serving, if the outgoing conversation only extends a pinned VRAM root
+        // by a short private tail (< 2048 tokens), skip parking a 160+ MiB SWA+full-KV copy to RAM:
+        // instant VMM zero-copy root restore + Cascade post-prefix prefill is 3-4x faster and avoids
+        // synchronous command-thread D2H/H2D stalls and host RAM thrashing.
         if (!cover && o.batch > 1 && live_imgs.empty()) {
             if (session().vram_prefix_enabled() && live.size() >= 1024) {
                 const int64_t vm = session().vram_prefix_match(live.data(), (int64_t) live.size());
-                if (vm >= 1024 && (int64_t) live.size() - vm < 512) return true;
+                if (vm >= 1024 && (int64_t) live.size() - vm < 2048) return true;
             }
             const ConvCheckpoint* root_ck = nullptr;
             for (const ConvCheckpoint& c : checks)

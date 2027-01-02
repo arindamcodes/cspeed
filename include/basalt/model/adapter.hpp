@@ -404,6 +404,11 @@ public:
         return save_cells(kv, positions);
     }
     virtual Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
+    /// Restore only the private tail [from_pos, positions) after [0, from_pos) was already attached zero-copy (e.g. VMM root prefix).
+    virtual Result restore_cells_from(const std::vector<core::ConversationKv>& kv, int64_t from_pos, int64_t positions) {
+        (void) from_pos;
+        return restore_cells(kv, positions);
+    }
     /// The positional state below `positions` copied device to device from `from`, another session of this model whose
     /// cells below `positions` hold the conversation to continue; copies_cells() says whether the model does.
     virtual bool copies_cells() const { return false; }

@@ -682,7 +682,7 @@ def _checked_tool_call(call: dict, label: str = "each tool call") -> dict:
     return {**call, "function": {"name": name, "arguments": args}}
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+def openai_to_messages(req: dict, session_id: str | None = None) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
     messages = []
     for m in _object_list(req.get("messages"), "messages"):
@@ -759,7 +759,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     # Deduplicates against the active prompt tail and never modifies the pinned system prefix (preserves Cascade cache).
     engram_flag = req.get("engram_memory")
     if engram_flag is True or (engram_flag is None and os.environ.get("COGITX_ENGRAM_MEMORY", "0") == "1"):
-        sid = req.get("session_id") or req.get("conversation_id") or req.get("user")
+        sid = session_id or req.get("session_id") or req.get("conversation_id") or req.get("user")
         if isinstance(sid, str) and sid.strip():
             from serve.engram_memory import GLOBAL_ENGRAM_MEMORY
             out_msgs = GLOBAL_ENGRAM_MEMORY.augment_messages(sid.strip(), out_msgs)

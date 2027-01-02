@@ -21,3 +21,7 @@ __pycache__/
 
 # Runtime dashboard state
 impact_dashboard_state.json
+
+# Benchmark run traces & logs
+benchmarks/cartesian_grocery/results/
+benchmarks/cartesian_grocery/*.log

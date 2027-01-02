@@ -170,7 +170,13 @@ class EngineSlots:
 
     BDONE_WAIT_S = 2.0   # a leaving consumer waits this long for its slot's BDONE (the request's draft counts)
 
-    YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one
+    YIELDS_MAX = 8   # times one prompt read may give way to a shorter waiting one
+
+    @staticmethod
+    def _is_shorter(waiter_len: int, cur_len: int) -> bool:
+        """A waiting prompt is meaningfully shorter when under half length OR >=3K tokens shorter with an <=10K prefix
+        (e.g. an 8K-prefix short search arriving behind 12K-124K long-history prefills)."""
+        return waiter_len * 2 <= cur_len or (waiter_len <= 10240 and cur_len - waiter_len >= 3072)
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: let requests
@@ -191,7 +197,7 @@ class EngineSlots:
                 if turn and self.ctl.acquire(timeout=0.5):
                     # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
                     with self.slot_cv:
-                        shorter = any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
+                        shorter = any(e is not entry and self._is_shorter(e[0], plen) for e in self.wait_lens)
                     if self.alive() and not shorter:
                         acquired = True
                         break
@@ -242,7 +248,7 @@ class EngineSlots:
         will run in, and the one the read waits in if it holds none yet)."""
         with self.slot_cv:
             return (sum(1 for b in self.slot_busy if not b) >= free and
-                    any(e[0] * 2 <= plen for e in self.wait_lens))
+                    any(self._is_shorter(e[0], plen) for e in self.wait_lens))
 
     def _hold(self, slot: int, count: int, *, cancelled: bool = False) -> None:
         """`slot` now holds `count` tokens (the epoch moves: what a prompt's held prefix said of it is stale)."""

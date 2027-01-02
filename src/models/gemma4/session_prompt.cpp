@@ -47,6 +47,13 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
+        if (t0 > 0 && r.yield && r.yield->requested && r.yield->requested(t0, n)) {
+            if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
+            r.yield->tokens = t0;
+            r.yield->chunk_rows = 0;
+            stale_ = false;
+            return {};
+        }
         if (n > kRows || (have_cascade && n <= kBatchRows)) {   // the prompt path (or Cascade post-prefix tail, even beside)
             if (!sh_->prompt.begin(ps, err)) return {model::Status::Error, "gemma4: " + err};
             struct End {
